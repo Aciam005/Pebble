@@ -1,8 +1,7 @@
 # AGENTS.md
 
 Pebble is a **visuals-only mock of a Pi-style coding agent TUI**, built with [Textual](https://github.com/Textualize/textual).
-The whole point: it *looks* like a working agent, but every "response" is canned theatre. Never wire it to a real
-model, API, or network — that would defeat the project's purpose.
+
 
 ## Commands
 
@@ -34,10 +33,8 @@ uv run pytest    # run the tests
 
 ## Invariants — read before changing anything
 
-- **Nothing real.** No API calls, no file access beyond `Path.cwd().name` for the footer, no persistence.
-  "Tool calls" are pre-written strings in `mock_agent.py`.
 - **`chunk()` contract**: the streamed pieces of a `say` step must join back to the original text exactly
   (each piece but the last carries a trailing space, because `Markdown.append` concatenates raw).
 - **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
   Shift+Tab thinking level, Escape stop, Ctrl+Q quit.
-- New "agent behaviour" means adding a script to `_SCRIPTS` — not adding logic.
+
