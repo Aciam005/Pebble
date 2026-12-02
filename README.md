@@ -1,9 +1,11 @@
 # Pebble
 Agent-067
 
-A **visual mock of a Pi-style coding agent TUI** built with [Textual](https://github.com/Textualize/textual).
-It looks like a working agent — transcript, tool calls, thinking blocks, command palette, status footer —
-but every response is canned theatre. No API, no model, no network.
+Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
+Today the interface is real — transcript, tool calls, thinking blocks, command palette, status
+footer — and so are `/connect` and `/models`: they save real OpenAI-compatible connections
+(e.g. [Ollama](https://docs.ollama.com/api/introduction) at `http://localhost:11434/v1`) and
+fetch their model lists. Replies are still canned theatre until the chat phase lands.
 
 ## Run
 
@@ -22,8 +24,18 @@ uv run pebble
 | `Ctrl+O` | expand / collapse tool output |
 | `Ctrl+T` | show / hide thinking blocks |
 | `Shift+Tab` | cycle thinking level (editor border color) |
-| `Escape` | stop the mock response |
+| `Escape` | stop the response / close a menu |
 | `Ctrl+Q` | quit |
+
+## Connect & models
+
+| command | does |
+|---|---|
+| `/connect` | pick a provider, enter its API URL + key, save the connection |
+| `/models` | gather models from every connection and pick one |
+
+Connections are stored in `user/` in the project path — created at startup, gitignored —
+with `reasoning_effort` saved as `high` for the upcoming chat integration.
 
 ## Test
 

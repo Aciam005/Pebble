@@ -1,7 +1,8 @@
 """Pebble — a Pi-inspired coding agent TUI.
 
 Visuals only: every "response" is canned theatre from mock_agent.py.
-Nothing here talks to a model, the filesystem, or the network.
+The exceptions are /connect and /models, which are real: they store API
+connections in user/ and fetch model lists from OpenAI-compatible endpoints.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
+from .connections import ensure_user_dir, load_connections, save_connection
 from .mock_agent import chunk, script_for
+from .screens import ConnectModal, ModelsModal, ProviderModal
 from .widgets import (
     THINKING_LEVELS,
     Banner,
@@ -28,8 +31,10 @@ from .widgets import (
 )
 
 MODELS = ["pi-4o", "pebble-mini", "agent-067-large"]
-COMMANDS = {  # name -> help; all of them are visual no-ops
-    "/model": "pick a model",
+COMMANDS = {  # name -> help; /connect and /models are real, the rest are visual no-ops
+    "/connect": "add an API connection",
+    "/model": "cycle mock models",
+    "/models": "pick from all connections",
     "/thinking": "cycle thinking level",
     "/new": "clear the session",
     "/compact": "shrink context",
@@ -48,14 +53,19 @@ class PebbleApp(App[None]):
         Binding("ctrl+o", "toggle_tools", "Tool output", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thinking", priority=True),
         Binding("shift+tab", "cycle_thinking", "Thinking level", priority=True),
-        Binding("escape", "abort", "Stop", show=False, priority=True),
+        # escape stays non-priority: app priority bindings run before screen
+        # bindings, and the modal screens must win Escape to close
+        Binding("escape", "abort", "Stop", show=False),
     ]
 
-    def __init__(self, chunk_delay: float = 0.04) -> None:
+    def __init__(self, chunk_delay: float = 0.04, user_dir: Path | None = None) -> None:
         super().__init__()
         self.chunk_delay = chunk_delay  # 0 in tests: no real-time sleeps
         self.session_no = 67
         self.model = MODELS[0]
+        self.model_conn: dict | None = None  # connection the /models pick came from
+        self.user_dir = user_dir or Path.cwd() / "user"
+        self.connections: list[dict] = []
         self.tokens = 0
         self.thinking_level = 0
         self.turn = 0
@@ -79,6 +89,8 @@ class PebbleApp(App[None]):
         yield StatusBar(id="status")
 
     def on_mount(self) -> None:
+        ensure_user_dir(self.user_dir)
+        self.connections = load_connections(self.user_dir)
         self.query_one("#palette", OptionList).display = False
         self.apply_thinking_level()
         self.query_one("#prompt").focus()
@@ -135,8 +147,20 @@ class PebbleApp(App[None]):
     async def run_command(self, text: str) -> None:
         name = text.split()[0]
         if name == "/model":
-            self.model = MODELS[(MODELS.index(self.model) + 1) % len(MODELS)]
+            try:  # a /models pick is not in the mock list — cycle from the top
+                index = (MODELS.index(self.model) + 1) % len(MODELS)
+            except ValueError:
+                index = 0
+            self.model = MODELS[index]
+            self.model_conn = None
             self.notify(f"model → {self.model} (mock)")
+        elif name == "/connect":
+            self.run_worker(self._connect_flow())
+        elif name == "/models":
+            if not self.connections:
+                self.notify("no connections yet — run /connect first", severity="error")
+                return
+            self.run_worker(self._models_flow())
         elif name == "/thinking":
             self.cycle_thinking()
         elif name == "/new":
@@ -158,6 +182,34 @@ class PebbleApp(App[None]):
         else:
             self.notify(f"unknown command: {name}", severity="error")
         self.refresh_status()
+
+    # -- connect / model menus ---------------------------------------------
+
+    async def _connect_flow(self) -> None:
+        """Worker: provider menu → credentials form → save. Escape at any step aborts."""
+        try:
+            provider = await self.push_screen_wait(ProviderModal())
+            creds = None if provider is None else await self.push_screen_wait(ConnectModal())
+        except asyncio.CancelledError:
+            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        if creds is not None:
+            self.connections = save_connection(self.user_dir, **creds)
+            self.notify(f"connected: {self.connections[-1]['name']}")
+        self.query_one("#prompt", PromptInput).focus()
+
+    async def _models_flow(self) -> None:
+        """Worker: pick one of the models gathered from every connection."""
+        try:
+            result = await self.push_screen_wait(ModelsModal(self.connections))
+        except asyncio.CancelledError:
+            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        if result is not None:
+            model, conn = result
+            self.model = model
+            self.model_conn = conn
+            self.notify(f"model → {model} ({conn['name']})")
+            self.refresh_status()
+        self.query_one("#prompt", PromptInput).focus()
 
     # -- mock agent loop ---------------------------------------------------
 

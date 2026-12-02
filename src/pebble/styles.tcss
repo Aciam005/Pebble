@@ -50,9 +50,33 @@ Markdown {
 
 /* Slash-command palette (appears above the editor while typing '/…'). */
 #palette {
-    height: 8;
+    height: 12;
     border: tall #2a303b;
     background: #151a21;
+}
+
+/* Modal menus: /connect provider + form, /models picker. */
+ModalScreen {
+    align: center middle;
+}
+#menu {
+    width: 64;
+    height: auto;
+    max-height: 16;
+    border: tall #2a303b;
+    background: #151a21;
+    padding: 1 2;
+}
+#menu Label {
+    margin: 0 0 1 0;
+    color: #8b93a1;
+}
+#menu Input {
+    margin: 0 0 1 0;
+}
+#menu OptionList {
+    height: 8;
+    background: #0e1116;
 }
 
 /* Editor: border color reflects the thinking level. */
