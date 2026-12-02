@@ -1,0 +1,78 @@
+/* Pebble — Pi-inspired dark look. */
+
+Screen {
+    background: #0e1116;
+}
+
+#transcript {
+    height: 1fr;
+    padding: 0 1;
+}
+
+.banner {
+    margin: 0 0 1 0;
+}
+
+.user {
+    margin: 1 0;
+}
+
+Markdown {
+    margin: 1 0;
+}
+
+.spinner {
+    height: 1;
+    margin: 1 0;
+}
+
+.dim-italic {
+    color: #6b7280;
+    text-style: italic;
+}
+
+.aborted {
+    color: #f0a558;
+}
+
+/* Tool calls and thinking blocks. */
+.tool CollapsibleTitle {
+    color: #9ecbff;
+}
+.thinking CollapsibleTitle {
+    color: #8b93a1;
+}
+.tool-output {
+    padding: 0 1;
+    background: #151a21;
+    color: #7d8590;
+}
+
+/* Slash-command palette (appears above the editor while typing '/…'). */
+#palette {
+    height: 8;
+    border: tall #2a303b;
+    background: #151a21;
+}
+
+/* Editor: border color reflects the thinking level. */
+#prompt {
+    height: auto;
+    min-height: 3;
+    max-height: 10;
+    border: tall #4a4e58;
+}
+#prompt.think-1 {
+    border: tall #d29a3a;
+}
+#prompt.think-2 {
+    border: tall #ff6b4a;
+}
+
+/* Status footer. */
+#status {
+    height: 1;
+    background: #151a21;
+    color: #8b93a1;
+    padding: 0 1;
+}

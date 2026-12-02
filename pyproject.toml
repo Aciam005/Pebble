@@ -1,0 +1,29 @@
+[project]
+name = "pebble"
+version = "0.1.0"
+description = "A Pi-inspired coding agent TUI — visuals only, no API"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "textual>=3.0",
+]
+
+[project.scripts]
+pebble = "pebble.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.25",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pebble"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
