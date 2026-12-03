@@ -2,15 +2,17 @@
 to end. Chat streams come from a fake stream_chat — no model, no network."""
 
 import json
+import shutil
 import time
+from pathlib import Path
 
-from pebble.app import PebbleApp
+from pebble.app import COMMANDS, PebbleApp
 from pebble.connections import save_connection
 from pebble.screens import ModelsModal, ProviderModal, ReasoningModal
-from pebble.session import Session, session_context
+from pebble.session import Session, session_context, sessions_dir
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage
-from textual.widgets import Input, Markdown, OptionList, TextArea
+from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 
 
 def _connected_app(user_dir, model="gpt-oss:20b"):
@@ -587,3 +589,123 @@ async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
         assert app.tokens_in == 0
         assert app.session.last_model() is not None  # the pick carries over
         assert app.session.last_model()["model"] == "gpt-oss:20b"
+
+
+# -- quality of life: palette keys, /cd, remembered model, models search ----
+
+
+async def test_palette_arrows_and_tab_complete(tmp_path):
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/")
+        await pilot.pause()  # the Changed event renders the palette
+        palette = app.query_one("#palette", OptionList)
+        assert palette.display and palette.option_count == len(COMMANDS)
+
+        await pilot.press("down")
+        await pilot.press("down")
+        assert palette.highlighted == 2
+        await pilot.press("tab")
+        assert editor.text == list(COMMANDS)[2]  # completed with the selected row
+        assert app._palette_names == [editor.text]  # the palette re-rendered around it
+
+        # with the palette closed the keys stay the editor's
+        editor.load_text("plain\ntext")
+        await pilot.pause()
+        await pilot.press("tab")
+        assert editor.text == "plain\ntext"  # tab inserted nothing
+        editor.cursor_location = (0, 0)
+        await pilot.press("down")
+        await pilot.press("up")
+        assert editor.cursor_location == (0, 0)  # the cursor moved and came back
+        assert palette.display is False
+
+        # a newline no longer keeps the palette stuck open
+        editor.load_text("/new\nmore")
+        await pilot.pause()
+        assert palette.display is False
+
+
+async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
+    (tmp_path / "projects").mkdir()
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        old = app.session.path
+        editor.load_text("/cd projects")  # relative paths resolve against the cwd
+        await pilot.press("enter")
+        await pilot.pause()
+
+        target = (tmp_path / "projects").resolve()
+        assert Path.cwd() == target
+        # the session file moved to the new cwd's folder — resume finds it there
+        assert app.session.path.parent == sessions_dir(tmp_path / "user", target)
+        assert app.session.path.exists() and not old.exists()
+        assert app.session.entries[-1]["type"] == "cd"  # record-only
+        assert str(target) in str(app.query_one(".cwd", Static).content)
+
+        # bare /cd and a missing directory are usage errors, not moves
+        editor.load_text("/cd")
+        await pilot.press("enter")
+        editor.load_text("/cd nope")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert Path.cwd() == target
+
+
+async def test_last_model_returns_on_startup_and_new(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")  # open the picker
+        await pilot.press("enter")  # pick the model
+        await app.workers.wait_for_complete()
+
+        saved = json.loads((user_dir / "last_model.json").read_text(encoding="utf-8"))
+        assert saved == {"connection": "https://ollama.com/v1", "model": "gpt-oss:20b"}
+        editor.load_text("/new")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.session.last_model()["model"] == "gpt-oss:20b"  # the fresh session gets it
+
+    # sessions wiped — a fresh install of the same user folder: the pick returns
+    # on startup without touching /models
+    shutil.rmtree(user_dir / "sessions")
+    second = PebbleApp(user_dir=user_dir)
+    async with second.run_test() as pilot:
+        assert second.model == "gpt-oss:20b"
+        assert second.model_conn["api_url"] == "https://ollama.com/v1"
+
+
+async def test_models_search_filters_as_you_type(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b", "qwen3:8b"]
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")  # opens the picker
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        # typing lands in the search bar without a click
+        assert app.focused is modal.query_one("#search", Input)
+        for key in "qwen":
+            await pilot.press(key)
+        await pilot.pause()
+        assert modal.query_one("#models", OptionList).option_count == 1
+        await pilot.press("enter")  # picks the filtered row
+        await app.workers.wait_for_complete()
+
+        assert app.model == "qwen3:8b"

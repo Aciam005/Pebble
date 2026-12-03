@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -30,8 +31,10 @@ from .connections import (
     fetch_reasoning_levels,
     level_name,
     load_connections,
+    load_last_model,
     load_model_reasoning,
     save_connection,
+    save_last_model,
     save_model_reasoning,
 )
 from .screens import ConnectModal, ModelsModal, ProviderModal, ReasoningModal
@@ -49,6 +52,7 @@ from .widgets import (
 )
 
 COMMANDS = {  # name -> help
+    "/cd": "change working directory",
     "/connect": "add an API connection",
     "/models": "pick from all connections",
     "/thinking": "cycle thinking level",
@@ -86,6 +90,7 @@ class PebbleApp(App[None]):
         self.tok_s: float | None = None  # last response's generation speed
         self._worker = None
         self._stop: threading.Event | None = None
+        self._palette_names: list[str] = []  # the palette's real commands, by row
 
     # -- layout ----------------------------------------------------------
 
@@ -111,14 +116,22 @@ class PebbleApp(App[None]):
         self.query_one("#prompt").focus()
 
     def _restore_model(self) -> None:
-        """A resumed session keeps its model pick when the connection still exists."""
-        pick = self.session.last_model()
-        if pick is None:
-            return
+        """The model back after a restart: the resumed session's pick, else
+        the last one picked anywhere — both only while the connection exists."""
+        pick = self.session.last_model() or load_last_model(self.user_dir)
+        if pick is not None:
+            self._apply_pick(pick)
+
+    def _apply_pick(self, pick: dict) -> None:
+        """Set the model from a remembered pick when its connection still
+        exists; the thinking half of the couple is the per-model pref."""
         conn = next((c for c in self.connections if c["api_url"] == pick["connection"]), None)
-        if conn is not None:
-            self.model = pick["model"]
-            self.model_conn = conn
+        if conn is None:
+            return
+        if self.model != pick["model"]:
+            self.model_levels = None
+        self.model = pick["model"]
+        self.model_conn = conn
 
     async def _replay(self) -> None:
         """Resume legibility: prompts and replies from the root-to-leaf path
@@ -141,7 +154,7 @@ class PebbleApp(App[None]):
 
     def refresh_status(self) -> None:
         self.query_one("#status", StatusBar).render_stats(
-            cwd=Path.cwd().name,
+            cwd=str(Path.cwd()),
             session=self.session.name if self.session else "—",
             model=self.model or "no model",
             thinking=self.thinking_display(),
@@ -174,14 +187,35 @@ class PebbleApp(App[None]):
     def refresh_palette(self, text: str) -> None:
         """Show the command palette while the editor holds a bare '/command'."""
         palette = self.query_one("#palette", OptionList)
-        if text.startswith("/") and " " not in text:
-            names = [c for c in COMMANDS if c.startswith(text)]
-            options = [f"{name:<10} {COMMANDS[name]}" for name in names]
-            options += ["(no match)"] if not names else []
+        if text.startswith("/") and " " not in text and "\n" not in text:
+            self._palette_names = [c for c in COMMANDS if c.startswith(text)]
+            options = [f"{name:<10} {COMMANDS[name]}" for name in self._palette_names]
+            options += ["(no match)"] if not self._palette_names else []
             palette.clear_options().add_options(options)
+            palette.highlighted = 0 if self._palette_names else None
             palette.display = True
         else:
             palette.display = False
+            self._palette_names = []
+
+    def palette_move(self, delta: int) -> bool:
+        """Up/Down while the palette is open: move its highlight, wrapping.
+        False = the palette is closed, the key stays the editor's."""
+        palette = self.query_one("#palette", OptionList)
+        if not (palette.display and self._palette_names):
+            return False
+        current = palette.highlighted if palette.highlighted is not None else 0
+        palette.highlighted = (current + delta) % len(self._palette_names)
+        return True
+
+    def palette_complete(self) -> None:
+        """TAB: complete the editor with the highlighted command. load_text
+        fires Changed, so the palette re-renders around the exact match."""
+        palette = self.query_one("#palette", OptionList)
+        if not (palette.display and self._palette_names):
+            return
+        index = palette.highlighted if palette.highlighted is not None else 0
+        self.query_one("#prompt", PromptInput).load_text(self._palette_names[index])
 
     async def run_command(self, text: str) -> None:
         name = text.split()[0]
@@ -199,6 +233,9 @@ class PebbleApp(App[None]):
             for child in list(transcript.children):
                 await child.remove()
             await self.say(Banner())
+            remembered = load_last_model(self.user_dir)
+            if remembered is not None:
+                self._apply_pick(remembered)
             self.session = Session.create(self.user_dir, Path.cwd())
             if self.model and self.model_conn:
                 self.session.append(
@@ -207,7 +244,21 @@ class PebbleApp(App[None]):
             self.tokens_in = 0
             self.tokens_out = 0
             self.tok_s = None
+            self.apply_thinking_level()
             self.notify(f"new session {self.session.name}")
+        elif name == "/cd":
+            arg = text[len("/cd"):].strip()
+            if not arg:
+                self.notify("usage: /cd <path>", severity="error")
+                return
+            path = Path(arg).expanduser().resolve()
+            if not path.is_dir():
+                self.notify(f"not a directory: {arg}", severity="error")
+                return
+            os.chdir(path)
+            self.session.move(self.user_dir, path)
+            self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
+            self.notify(f"cwd → {path}")
         elif name == "/help":
             self.notify(
                 "enter send · shift+enter newline · ctrl+o tools · ctrl+t thinking "
@@ -243,6 +294,7 @@ class PebbleApp(App[None]):
             self.model_conn = conn
             self.model_levels = None
             self.session.append("model", model=model, connection=conn["api_url"])
+            save_last_model(self.user_dir, conn["api_url"], model)
             self.notify(f"model → {model} ({conn['name']})")
             if PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
                 await self._reasoning_flow(model, conn)

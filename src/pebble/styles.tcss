@@ -97,10 +97,18 @@ ModalScreen {
     border: tall #ff6b4a;
 }
 
-/* Status footer. */
+/* Status footer: stats left, the working directory pinned to the right. */
 #status {
     height: 1;
     background: #151a21;
     color: #8b93a1;
+}
+#status .stats {
+    width: 1fr;
     padding: 0 1;
+}
+#status .cwd {
+    width: auto;
+    padding: 0 1;
+    color: #6b7280;
 }

@@ -121,3 +121,23 @@ def save_model_reasoning(user_dir: Path, api_url: str, model: str, level: object
     prefs = load_model_prefs(user_dir)
     prefs[f"{api_url}|{model}"] = level
     model_prefs_path(user_dir).write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+
+
+def last_model_path(user_dir: Path) -> Path:
+    return user_dir / "last_model.json"
+
+
+def load_last_model(user_dir: Path) -> dict | None:
+    """The last picked {connection, model} — the thinking half of the couple is
+    the per-model pref in model_prefs.json, which the pick carries with it."""
+    path = last_model_path(user_dir)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_last_model(user_dir: Path, api_url: str, model: str) -> None:
+    """Remember the pick across restarts: reapplied at startup and on /new."""
+    last_model_path(user_dir).write_text(
+        json.dumps({"connection": api_url, "model": model}), encoding="utf-8"
+    )

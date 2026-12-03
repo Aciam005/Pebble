@@ -7,14 +7,16 @@ the full record; buildContext() walks the current leaf back to the root and
 that path — not the file — is what the model sees.
 
 Entry types recorded now: session (metadata), user, assistant, tool_call,
-tool_result, model / thinking (switches, record-only), usage. Reserved for
-later phases: label, compaction, extension.
+tool_result, model / thinking (switches, record-only), usage, cd (a /cd
+relocation, record-only). Reserved for later phases: label, compaction,
+extension.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +74,17 @@ class Session:
     def build_context(self) -> list[dict]:
         """The root-to-leaf path as OpenAI messages — the model's context."""
         return session_context(self.entries, self.leaf)
+
+    def move(self, user_dir: Path, cwd: Path) -> None:
+        """Relocate the file to another working directory's folder — a session
+        follows the user across a /cd, so resume finds it there."""
+        folder = sessions_dir(user_dir, cwd)
+        new_path = folder / self.path.name
+        if new_path == self.path:
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.path), str(new_path))
+        self.path = new_path
 
     def last_model(self) -> dict | None:
         """The most recent model pick recorded in this session, for resume."""

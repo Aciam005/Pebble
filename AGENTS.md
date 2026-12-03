@@ -8,7 +8,9 @@ appended verbatim, session token usage in the footer). The thinking level sent i
 remembered pick from `user/model_prefs.json`, else the connection's `reasoning_effort`.
 Tool calls (`read` / `write` / `edit` / `bash`) execute for real and feed their results back
 into the stream; sessions are append-only JSONL trees in `user/sessions/`, resumed on
-launch. Prices land later.
+launch. QoL pass: the command palette completes with ↑/↓ + Tab, `/cd` moves the working
+directory (the session moves with it), the last model pick returns on start-up and `/new`,
+and the `/models` list filters as you type. Prices land later.
 
 
 ## Commands
@@ -24,11 +26,11 @@ uv run pytest    # run the tests
 | File | Role |
 |---|---|
 | `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / thinking-level workers, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume) |
-| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker, per-model thinking-levels picker |
-| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
+| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker |
+| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd` |
 | `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level) |
 | `src/pebble/__init__.py` | Package marker only |
@@ -40,12 +42,17 @@ uv run pytest    # run the tests
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
   behaviour (reply and reasoning reconstruct exactly, usage reaches the footer, escape aborts,
   tool calls execute and feed back, validation failures reach the model without executing,
-  sessions resume across restarts). They never touch a model or network: the chat tests
-  monkeypatch `pebble.app.stream_chat`, the models/menu tests `fetch_models` /
-  `fetch_reasoning_levels`, the same way. Tool coercion/validation/execution and the session
-  tree are unit-tested directly against tmp folders.
+  sessions resume across restarts) and on the QoL pass (palette arrows + Tab completion,
+  `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
+  returns on a fresh boot and `/new`, the `/models` search filters as you type). They never
+  touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`, the
+  models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
+  coercion/validation/execution and the session tree are unit-tested directly against tmp folders.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
-- `user/` — saved connections and per-model thinking-level picks (`connections.json`, `model_prefs.json`; gitignored, created at startup), and `sessions/` — one append-only JSONL file per session, organized by working directory. Tests point it at a tmp folder, so they never touch the network or the real session files.
+- `user/` — saved connections and per-model thinking-level picks plus the last picked model
+  (`connections.json`, `model_prefs.json`, `last_model.json`; gitignored, created at startup),
+  and `sessions/` — one append-only JSONL file per session, organized by working directory.
+  Tests point it at a tmp folder, so they never touch the network or the real session files.
 
 ## Invariants — read before changing anything
 
@@ -53,7 +60,8 @@ uv run pytest    # run the tests
   exactly as the API sent them, never re-split — `Markdown.append` concatenates raw, so reshaping
   chunks is how words once glued together at seams ("reproduceit").
 - **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
-  Shift+Tab thinking level, Escape stop / close menus, Ctrl+Q quit.
+  Shift+Tab thinking level, Escape stop / close menus, Ctrl+Q quit — and while the command
+  palette is open, ↑/↓ move its suggestion and Tab completes it.
 - **Binding actions are `action_*` methods**: a binding dispatches to the method named
   `action_<name>` — a plain method of the same name silently never runs. Shift+Tab was dead
   in the mock era this way; `test_shift_tab_cycles_the_models_levels_and_saves` pins it.
@@ -86,7 +94,7 @@ uv run pytest    # run the tests
 - **The session file is the record, the path is the context**: entries are appended one JSON
   line at a time, never rewritten — every entry gets `id`/`parentId` at its current leaf, and
   `buildContext()` walks leaf → root into OpenAI messages (tool_call entries group into the
-  assistant message that made them; record-only types — model/thinking/usage — stay in the
+  assistant message that made them; record-only types — model/thinking/usage/cd — stay in the
   file, not the context). Deleting a session = deleting its file. Launch resumes the newest
   file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders only
   prompts and replies; reasoning and tool history stay in the file.
@@ -105,4 +113,26 @@ uv run pytest    # run the tests
   is cached between turns.
 - shortcut: no cap on tool-loop iterations — a runaway model loops until Escape; add a
   counter if it ever burns tokens in practice.
+- **Never name a widget/screen method after a Textual internal**: the compositor calls
+  `Widget._render()` itself — a filter helper by that name on `ModelsModal` made every
+  `/models` open die with `visual=None`, and the crash pointed at the wrong place (the
+  render pipeline, not the helper). `test_models_search_filters_as_you_type` guards the
+  flow; the rule guards every future helper.
+- **The palette owns ↑/↓/Tab while it is open**: they are priority bindings on
+  `PromptInput`; the palette visible → move its highlight (wrapping) / complete the editor
+  with the selected command (`load_text` fires `Changed`, so the palette re-renders around
+  the exact match); palette closed → they delegate to `TextArea`'s own cursor actions, so
+  the editor never loses its keys. `test_palette_arrows_and_tab_complete` pins both sides.
+- **`/cd` moves the work and the record**: `os.chdir` + `Session.move` relocate the file
+  into the new cwd's session folder, a record-only `cd` entry notes it, and everything that
+  reads `Path.cwd()` at use time (tool paths, `AGENTS.md`, new sessions) simply follows.
+  Bare `/cd` or a missing directory is a usage error, never a move.
+- **The last model pick outlives the process**: saved to `user/last_model.json` on every
+  `/models` pick; startup restores the resumed session's pick first, else the last-used one
+  (only while its connection still exists); `/new` re-applies the remembered couple. The
+  thinking half needs no extra storage — it is the per-model pref `current_effort()` reads.
+- **The models menu is type-first**: the search `Input` is focused on mount (typing filters
+  immediately — no click), ↑/↓ are screen bindings routed to the list, Enter on the Input
+  picks the highlighted row. The filter survives the gather: the worker's final row lands
+  in `_refresh_options` — so a filter typed mid-gather re-applies when models arrive.
 
