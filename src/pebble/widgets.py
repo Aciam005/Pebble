@@ -60,9 +60,10 @@ class ToolCall(Collapsible):
     """A tool call with its output, collapsed by default (Ctrl+O toggles all)."""
 
     def __init__(self, tool: str, args: str, output: str, seconds: float) -> None:
+        shown = args if len(args) <= 60 else args[:57] + "…"
         super().__init__(
             Static(escape(output), classes="tool-output"),
-            title=f"{escape(tool)}  {escape(args)}  [dim]({seconds:.1f}s)[/]",
+            title=f"{escape(tool)}  {escape(shown)}  [dim]({seconds:.1f}s)[/]",
             collapsed=True,
             classes="tool",
         )

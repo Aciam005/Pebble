@@ -2,11 +2,13 @@
 Agent-067
 
 Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
-Today the chat is real: `/connect` and `/models` save OpenAI-compatible connections through
+Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections through
 provider profiles (a custom endpoint, or [Ollama](https://docs.ollama.com/api/introduction)
-with its cloud URL `https://ollama.com/v1` prefilled), and prompts stream replies from
+with its cloud URL `https://ollama.com/v1` prefilled), prompts stream replies from
 `POST {base}/chat/completions` — reasoning live in a thinking block, the answer in markdown,
-token usage in the footer. Conversations live in memory only; tool calls land later.
+token usage in the footer — and tool calls (`read` / `write` / `edit` / `bash`) execute for
+real, their results feeding back into the stream. Sessions are append-only JSONL trees in
+`user/sessions/`, resumed on launch.
 
 ## Run
 
@@ -46,7 +48,23 @@ Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the tr
 The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last reply's
 generation speed in tok/s — and cost stays `$0.00` until providers expose prices by API.
 The thinking level each request sends is the model's remembered pick (from the `/models`
-menu or Shift+Tab), else the connection's default. Nothing is saved between runs.
+menu or Shift+Tab), else the connection's default.
+
+When the model calls a tool, Pebble coerces its arguments against the schema
+(`"50"` → `50`), validates the rest, and runs it — a failed validation becomes terse
+feedback the model retries from, never a crash. `bash` runs PowerShell on Windows,
+`/bin/sh` elsewhere; every execution lands in the transcript as a collapsible row
+(Ctrl+O). Each turn's context is the system prompt + the project's `AGENTS.md` +
+the session's root-to-leaf path.
+
+## Sessions
+
+One append-only JSONL file per session, under `user/sessions/--<cwd>--/`, organized by
+working directory. Every line is one entry (message, tool call or result, model or
+thinking-level switch, usage) linked to its parent — a tree, whose current leaf is the
+conversation. Launching Pebble resumes the newest session for the directory (the model
+pick comes back with it); `/new` starts a fresh file; deleting a session is deleting its
+file. shortcut: no rewind/branching UI yet — the tree format already supports it.
 
 ## Test
 

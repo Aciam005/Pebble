@@ -1,12 +1,14 @@
 # AGENTS.md
 
 Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
-Today the chat is real: `/connect` and `/models` save OpenAI-compatible connections in `user/`
+Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections in `user/`
 as provider profiles — generic, or Ollama with its cloud URL prefilled — and prompts stream
 replies from `POST {base}/chat/completions` (reasoning live in a thinking block, the answer
 appended verbatim, session token usage in the footer). The thinking level sent is the model's
 remembered pick from `user/model_prefs.json`, else the connection's `reasoning_effort`.
-Conversations live in memory only — nothing is saved between runs. Tool calls and prices land later.
+Tool calls (`read` / `write` / `edit` / `bash`) execute for real and feed their results back
+into the stream; sessions are append-only JSONL trees in `user/sessions/`, resumed on
+launch. Prices land later.
 
 
 ## Commands
@@ -21,10 +23,12 @@ uv run pytest    # run the tests
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / thinking-level workers, the chat worker |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / thinking-level workers, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume) |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker, per-model thinking-levels picker |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
-| `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "usage", value)` SSE events |
+| `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
+| `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages |
 | `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level) |
 | `src/pebble/__init__.py` | Package marker only |
@@ -35,11 +39,13 @@ uv run pytest    # run the tests
 
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
   behaviour (reply and reasoning reconstruct exactly, usage reaches the footer, escape aborts,
-  history carries the previous turn). They never touch a model or network: the chat tests
+  tool calls execute and feed back, validation failures reach the model without executing,
+  sessions resume across restarts). They never touch a model or network: the chat tests
   monkeypatch `pebble.app.stream_chat`, the models/menu tests `fetch_models` /
-  `fetch_reasoning_levels`, the same way.
+  `fetch_reasoning_levels`, the same way. Tool coercion/validation/execution and the session
+  tree are unit-tested directly against tmp folders.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
-- `user/` — saved connections and per-model thinking-level picks (`connections.json`, `model_prefs.json`; gitignored, created at startup). Tests point it at a tmp folder, so they never touch the network.
+- `user/` — saved connections and per-model thinking-level picks (`connections.json`, `model_prefs.json`; gitignored, created at startup), and `sessions/` — one append-only JSONL file per session, organized by working directory. Tests point it at a tmp folder, so they never touch the network or the real session files.
 
 ## Invariants — read before changing anything
 
@@ -76,5 +82,27 @@ uv run pytest    # run the tests
   JSON becomes a `✗` row in the transcript, not a swallowed exception or a hang.
 - **Abort is cooperative**: Escape sets the stop event and cancels the worker; the blocking
   reader thread exits at its next byte (or `STREAM_TIMEOUT` closes the socket). A partial reply
-  is kept in history. shortcut: a stalled stream lingers up to STREAM_TIMEOUT after Escape.
+  is kept in the session. shortcut: a stalled stream lingers up to STREAM_TIMEOUT after Escape.
+- **The session file is the record, the path is the context**: entries are appended one JSON
+  line at a time, never rewritten — every entry gets `id`/`parentId` at its current leaf, and
+  `buildContext()` walks leaf → root into OpenAI messages (tool_call entries group into the
+  assistant message that made them; record-only types — model/thinking/usage — stay in the
+  file, not the context). Deleting a session = deleting its file. Launch resumes the newest
+  file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders only
+  prompts and replies; reasoning and tool history stay in the file.
+  shortcut: no rewind/branching UI yet — the tree format already supports it.
+- **Coercion before validation, rejection is feedback**: the schema is the single source of
+  truth — coerce what's forgivable (`"50"` → `50`, `"true"` → `true`, lone value → one-item
+  array, null optional dropped), then validate; a failure becomes a terse tool result
+  (`path: missing`) the model retries from. Tool and validation errors are *content*, never
+  a `✗` row or a crash — only transport errors are. `test_validation_failure_is_fed_back_not_executed` pins it.
+- **Tool-call arguments accumulate verbatim, per index**: streamed `delta.tool_calls`
+  fragments concatenate raw (same rule as content deltas — reshaping is how words once
+  glued at seams) and calls are emitted complete after the stream; every `tool_call` entry
+  is always followed by its `tool_result`, even when validation or execution failed.
+- **The context is assembled per request**: system prompt + `AGENTS.md` (re-read from disk
+  every turn — the model may edit it mid-session) + the session path + tool schemas. Nothing
+  is cached between turns.
+- shortcut: no cap on tool-loop iterations — a runaway model loops until Escape; add a
+  counter if it ever burns tokens in practice.
 

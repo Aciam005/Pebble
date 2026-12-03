@@ -2,13 +2,16 @@
 
 Real chat: /connect and /models manage OpenAI-compatible connections, and
 prompts stream replies from POST {base}/chat/completions — reasoning live in
-a thinking block, the answer in markdown, token usage in the footer.
-Conversations live in memory only — nothing is saved between runs.
+a thinking block, the answer in markdown, token usage in the footer. Tool
+calls (read / write / edit / bash) execute for real and their results feed
+back into the stream; sessions are append-only JSONL trees in user/sessions,
+resumed on launch.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -32,6 +35,8 @@ from .connections import (
     save_model_reasoning,
 )
 from .screens import ConnectModal, ModelsModal, ProviderModal, ReasoningModal
+from .session import Session, load_latest
+from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
     THINKING_LEVELS,
     Banner,
@@ -47,7 +52,7 @@ COMMANDS = {  # name -> help
     "/connect": "add an API connection",
     "/models": "pick from all connections",
     "/thinking": "cycle thinking level",
-    "/new": "clear the session",
+    "/new": "start a fresh session",
     "/help": "show keys",
 }
 
@@ -70,22 +75,17 @@ class PebbleApp(App[None]):
 
     def __init__(self, user_dir: Path | None = None) -> None:
         super().__init__()
-        self.session_no = 67
         self.model: str | None = None  # None until a /models pick
         self.model_conn: dict | None = None  # connection the pick came from
         self.model_levels: dict | None = None  # its /api/show thinking metadata
         self.user_dir = user_dir or Path.cwd() / "user"
         self.connections: list[dict] = []
-        self.history: list[dict] = []  # in-memory turns: {"role", "content"}
+        self.session: Session | None = None  # created in on_mount (resume or fresh)
         self.tokens_in = 0  # session totals since /new
         self.tokens_out = 0
         self.tok_s: float | None = None  # last response's generation speed
         self._worker = None
         self._stop: threading.Event | None = None
-
-    @property
-    def session(self) -> str:
-        return f"s-{self.session_no:03d}"
 
     # -- layout ----------------------------------------------------------
 
@@ -96,12 +96,40 @@ class PebbleApp(App[None]):
         yield PromptInput(id="prompt")
         yield StatusBar(id="status")
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
         ensure_user_dir(self.user_dir)
         self.connections = load_connections(self.user_dir)
+        self.session = load_latest(self.user_dir, Path.cwd()) or Session.create(
+            self.user_dir, Path.cwd()
+        )
+        self._restore_model()
         self.query_one("#palette", OptionList).display = False
+        await self._replay()
+        if len(self.session.entries) > 1:  # more than the metadata line = resumed
+            self.notify(f"resumed {self.session.name}")
         self.apply_thinking_level()
         self.query_one("#prompt").focus()
+
+    def _restore_model(self) -> None:
+        """A resumed session keeps its model pick when the connection still exists."""
+        pick = self.session.last_model()
+        if pick is None:
+            return
+        conn = next((c for c in self.connections if c["api_url"] == pick["connection"]), None)
+        if conn is not None:
+            self.model = pick["model"]
+            self.model_conn = conn
+
+    async def _replay(self) -> None:
+        """Resume legibility: prompts and replies from the root-to-leaf path
+        re-appear as plain widgets; reasoning and tool history stay in the file."""
+        if self.session is None:
+            return
+        for message in self.session.build_context():
+            if message["role"] == "user":
+                await self.say(UserMessage(message["content"]))
+            elif message["role"] == "assistant" and message.get("content"):
+                await self.say(Markdown(message["content"]))
 
     # -- transcript -------------------------------------------------------
 
@@ -114,7 +142,7 @@ class PebbleApp(App[None]):
     def refresh_status(self) -> None:
         self.query_one("#status", StatusBar).render_stats(
             cwd=Path.cwd().name,
-            session=self.session,
+            session=self.session.name if self.session else "—",
             model=self.model or "no model",
             thinking=self.thinking_display(),
             tokens_in=self.tokens_in,
@@ -171,12 +199,15 @@ class PebbleApp(App[None]):
             for child in list(transcript.children):
                 await child.remove()
             await self.say(Banner())
-            self.session_no += 1
-            self.history = []
+            self.session = Session.create(self.user_dir, Path.cwd())
+            if self.model and self.model_conn:
+                self.session.append(
+                    "model", model=self.model, connection=self.model_conn["api_url"]
+                )
             self.tokens_in = 0
             self.tokens_out = 0
             self.tok_s = None
-            self.notify(f"new session {self.session}")
+            self.notify(f"new session {self.session.name}")
         elif name == "/help":
             self.notify(
                 "enter send · shift+enter newline · ctrl+o tools · ctrl+t thinking "
@@ -211,6 +242,7 @@ class PebbleApp(App[None]):
             self.model = model
             self.model_conn = conn
             self.model_levels = None
+            self.session.append("model", model=model, connection=conn["api_url"])
             self.notify(f"model → {model} ({conn['name']})")
             if PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
                 await self._reasoning_flow(model, conn)
@@ -241,65 +273,132 @@ class PebbleApp(App[None]):
     # -- chat loop ---------------------------------------------------------
 
     def start_response(self, prompt: str) -> None:
-        self.history.append({"role": "user", "content": prompt})
+        self.session.append("user", content=prompt)
         if self._stop is not None:
             self._stop.set()  # a replaced response stops reading its old stream
         self._stop = threading.Event()
         self._worker = self.run_worker(self._respond(), group="response", exclusive=True)
 
+    def system_message(self) -> dict:
+        """The system prompt plus the project's AGENTS.md, re-read each turn —
+        the model may edit it mid-session."""
+        text = SYSTEM_PROMPT
+        agents = Path.cwd() / "AGENTS.md"
+        if agents.exists():
+            text += "\n\n" + agents.read_text(encoding="utf-8")
+        return {"role": "system", "content": text}
+
     async def _respond(self) -> None:
-        """Worker: stream the model's reply into the transcript — reasoning live
-        in a thinking block, the answer appended verbatim as markdown — then
-        record the turn and the usage."""
+        """Worker: the agent loop — assemble the context (system prompt +
+        AGENTS.md + the session path), stream; tool calls are coerced,
+        validated, executed, their results appended to the session and fed
+        back, and the stream resumes — until a response without tool calls
+        ends the turn."""
         conn, model = self.model_conn, self.model
         effort = reasoning_effort(conn, self.user_dir, model)
-        stream = stream_chat(conn, model, self.history, effort, self._stop)
+        system = self.system_message()
         spinner = ThinkingLine()
         thinking: ThinkingBlock | None = None
         reply: Markdown | None = None
         reply_text = ""
+        usage: dict | None = None
         gen_start: float | None = None  # first content byte: tok/s measures generation
-        usage = None
         try:
-            await self.say(spinner)
             while True:
-                event = await asyncio.to_thread(next, stream, _END)
-                if event is _END:
+                spinner = ThinkingLine()
+                await self.say(spinner)
+                stream = stream_chat(
+                    conn, model, [system] + self.session.build_context(),
+                    effort, self._stop, TOOLS,
+                )
+                calls: list[dict] = []
+                while True:
+                    event = await asyncio.to_thread(next, stream, _END)
+                    if event is _END:
+                        break
+                    kind, value = event
+                    if kind == "reasoning":
+                        if thinking is None:
+                            thinking = ThinkingBlock()
+                            thinking.collapsed = False  # show the reasoning live
+                            await self.say(thinking)
+                        thinking.append(value)
+                    elif kind == "content":
+                        if reply is None:
+                            await self._remove_widget(spinner)
+                            reply = Markdown("")
+                            await self.say(reply)
+                            gen_start = time.perf_counter()
+                        reply_text += value
+                        await reply.append(value)
+                    elif kind == "tool_call":
+                        calls.append(value)
+                    elif kind == "usage":
+                        usage = value
+                if thinking is not None:
+                    thinking.collapsed = True
+                    thinking = None
+                self._record_usage(usage, gen_start)
+                usage, gen_start = None, None
+                if not calls:
                     break
-                kind, value = event
-                if kind == "reasoning":
-                    if thinking is None:
-                        thinking = ThinkingBlock()
-                        thinking.collapsed = False  # show the reasoning live
-                        await self.say(thinking)
-                    thinking.append(value)
-                elif kind == "content":
-                    if reply is None:
-                        await self._remove_widget(spinner)
-                        reply = Markdown("")
-                        await self.say(reply)
-                        gen_start = time.perf_counter()
-                    reply_text += value
-                    await reply.append(value)
-                elif kind == "usage":
-                    usage = value
+                # a tool turn: record it, run every call, feed the results back
+                self.session.append("assistant", content=reply_text)
+                for call in calls:
+                    self.session.append(
+                        "tool_call", callId=call["id"], name=call["name"],
+                        arguments=call["arguments"],
+                    )
+                for call in calls:
+                    started = time.perf_counter()
+                    output = await asyncio.to_thread(self._run_tool, call)
+                    self.session.append("tool_result", callId=call["id"], content=output)
+                    await self.say(
+                        ToolCall(call["name"], call["arguments"], output,
+                                 time.perf_counter() - started)
+                    )
+                reply, reply_text = None, ""
         except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
             await self.say(Static(f"✗ {escape(str(err))}", classes="error"))
         finally:
             if reply_text:  # keep the turn (partial on abort) for the next request
-                self.history.append({"role": "assistant", "content": reply_text})
-            if usage:
-                self.tokens_in += usage.get("prompt_tokens") or 0
-                self.tokens_out += usage.get("completion_tokens") or 0
-                if gen_start is not None and usage.get("completion_tokens"):
-                    elapsed = time.perf_counter() - gen_start
-                    if elapsed > 0:
-                        self.tok_s = usage["completion_tokens"] / elapsed
-            if thinking is not None:
-                thinking.collapsed = True
+                self.session.append("assistant", content=reply_text)
             # call_after_refresh: safe to run even when the worker is cancelled
             self.call_after_refresh(self._remove_widget, spinner)
             self.refresh_status()
+
+    def _run_tool(self, call: dict) -> str:
+        """Coerce, validate, execute — a validation failure is feedback, not a
+        crash: the terse error becomes the tool result and the model retries."""
+        schema = TOOLS_BY_NAME.get(call["name"])
+        if schema is None:
+            return f"unknown tool: {call['name']}"
+        try:
+            args = json.loads(call["arguments"] or "{}")
+        except ValueError:
+            return "arguments: invalid JSON"
+        if not isinstance(args, dict):
+            return "arguments: expected object"
+        args = coerce(args, schema)
+        errors = validate(args, schema)
+        if errors:
+            return "\n".join(errors)
+        return execute(call["name"], args, Path.cwd())
+
+    def _record_usage(self, usage: dict | None, gen_start: float | None) -> None:
+        if not usage:
+            return
+        self.tokens_in += usage.get("prompt_tokens") or 0
+        self.tokens_out += usage.get("completion_tokens") or 0
+        self.session.append(
+            "usage",
+            promptTokens=usage.get("prompt_tokens"),
+            completionTokens=usage.get("completion_tokens"),
+        )
+        if gen_start is not None and usage.get("completion_tokens"):
+            elapsed = time.perf_counter() - gen_start
+            if elapsed > 0:
+                self.tok_s = usage["completion_tokens"] / elapsed
 
     async def _remove_widget(self, widget: Widget) -> None:
         if widget.is_mounted:
@@ -338,6 +437,7 @@ class PebbleApp(App[None]):
             index = 0
         pick = values[index]
         save_model_reasoning(self.user_dir, self.model_conn["api_url"], self.model, pick)
+        self.session.append("thinking", level=pick)
         self.notify(f"thinking: {level_name(pick)}")
         self.apply_thinking_level()
 
