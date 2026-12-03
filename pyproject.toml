@@ -1,7 +1,7 @@
 [project]
 name = "pebble"
 version = "0.1.0"
-description = "A Pi-inspired coding agent TUI — visuals only, no API"
+description = "A Pi-inspired coding agent TUI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
