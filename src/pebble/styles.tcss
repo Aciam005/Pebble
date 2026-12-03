@@ -35,6 +35,10 @@ Markdown {
     color: #f0a558;
 }
 
+.error {
+    color: #f26d6d;
+}
+
 /* Tool calls and thinking blocks. */
 .tool CollapsibleTitle {
     color: #9ecbff;

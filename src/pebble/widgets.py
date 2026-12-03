@@ -8,7 +8,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.widgets import Collapsible, LoadingIndicator, Static, TextArea
 
-THINKING_LEVELS = ("off", "medium", "high")
+THINKING_LEVELS = ("none", "medium", "high")  # generic cycle when a model's levels are unknown
 
 
 class Banner(Static):
@@ -31,7 +31,7 @@ class UserMessage(Static):
 
 
 class ThinkingLine(Horizontal):
-    """'thinking…' spinner row shown while the mock agent works."""
+    """'thinking…' spinner row shown while the model works."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -44,13 +44,16 @@ class ThinkingLine(Horizontal):
 class ThinkingBlock(Collapsible):
     """A reasoning block, hidden by default (Ctrl+T toggles all)."""
 
-    def __init__(self, text: str) -> None:
-        super().__init__(
-            Static(escape(text), classes="dim-italic"),
-            title="thinking",
-            collapsed=True,
-            classes="thinking",
-        )
+    def __init__(self, text: str = "") -> None:
+        # direct reference: query_one(Static) is ambiguous here, CollapsibleTitle
+        # is also a Static (and wins the query) — the reasoning ended up in the title
+        self._body = Static(escape(text), classes="dim-italic")
+        super().__init__(self._body, title="thinking", collapsed=True, classes="thinking")
+        self._text = text
+
+    def append(self, text: str) -> None:
+        self._text += text
+        self._body.update(escape(self._text))
 
 
 class ToolCall(Collapsible):
@@ -66,7 +69,7 @@ class ToolCall(Collapsible):
 
 
 class StatusBar(Static):
-    """Footer: folder, session, model, context, usage, cost — Pi-style."""
+    """Footer: folder, session, model, usage, cost — Pi-style."""
 
     def render_stats(
         self,
@@ -74,14 +77,15 @@ class StatusBar(Static):
         session: str,
         model: str,
         thinking: str,
-        ctx_pct: int,
-        tokens: int,
-        cost: float,
+        tokens_in: int,
+        tokens_out: int,
+        tok_s: float | None,
     ) -> None:
-        self.last_stats = (
+        speed = "—" if tok_s is None else f"{tok_s:.1f}"
+        self.last_stats = (  # shortcut: $0.00 until a provider exposes prices by API
             f"[dim]{escape(cwd)}[/]  [dim]•[/]  [b]{session}[/]  [dim]•[/]  "
-            f"{escape(model)}  [dim]•[/]  ctx [b]{ctx_pct}%[/]  [dim]•[/]  "
-            f"{tokens:,} tok  [dim]•[/]  ${cost:.4f}  [dim]•[/]  "
+            f"{escape(model)}  [dim]•[/]  ↑[b]{tokens_in:,}[/] ↓[b]{tokens_out:,}[/] tok"
+            f"  [dim]•[/]  [b]{speed}[/] tok/s  [dim]•[/]  $0.00  [dim]•[/]  "
             f"thinking: [b]{thinking}[/]"
         )
         self.update(self.last_stats)
