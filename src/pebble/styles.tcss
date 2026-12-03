@@ -55,7 +55,7 @@ Markdown {
     background: #151a21;
 }
 
-/* Modal menus: /connect provider + form, /models picker. */
+/* Modal menus: /connect provider + form, /models picker, thinking-levels picker. */
 ModalScreen {
     align: center middle;
 }

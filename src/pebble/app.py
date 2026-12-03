@@ -16,9 +16,18 @@ from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
-from .connections import ensure_user_dir, load_connections, save_connection
+from .connections import (
+    PROFILES,
+    ensure_user_dir,
+    fetch_reasoning_levels,
+    level_name,
+    load_connections,
+    load_model_reasoning,
+    save_connection,
+    save_model_reasoning,
+)
 from .mock_agent import chunk, script_for
-from .screens import ConnectModal, ModelsModal, ProviderModal
+from .screens import ConnectModal, ModelsModal, ProviderModal, ReasoningModal
 from .widgets import (
     THINKING_LEVELS,
     Banner,
@@ -189,7 +198,7 @@ class PebbleApp(App[None]):
         """Worker: provider menu → credentials form → save. Escape at any step aborts."""
         try:
             provider = await self.push_screen_wait(ProviderModal())
-            creds = None if provider is None else await self.push_screen_wait(ConnectModal())
+            creds = None if provider is None else await self.push_screen_wait(ConnectModal(provider))
         except asyncio.CancelledError:
             raise  # app is quitting: the DOM may already be gone — nothing to refocus
         if creds is not None:
@@ -208,8 +217,29 @@ class PebbleApp(App[None]):
             self.model = model
             self.model_conn = conn
             self.notify(f"model → {model} ({conn['name']})")
+            if PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
+                await self._reasoning_flow(model, conn)
             self.refresh_status()
         self.query_one("#prompt", PromptInput).focus()
+
+    async def _reasoning_flow(self, model: str, conn: dict) -> None:
+        """Ask the profile's API which thinking levels this model supports, let the
+        user pick one, remember it per model. No metadata or a failed fetch: the
+        model pick stands, no menu."""
+        try:
+            levels = await asyncio.to_thread(fetch_reasoning_levels, conn, model)
+        except (OSError, ValueError):  # unreachable / bad JSON — fetch_models' error set
+            return
+        if not levels:
+            return
+        current = load_model_reasoning(self.user_dir, conn["api_url"], model)
+        try:
+            pick = await self.push_screen_wait(ReasoningModal(model, levels, current))
+        except asyncio.CancelledError:
+            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        if pick is not None:
+            save_model_reasoning(self.user_dir, conn["api_url"], model, pick)
+            self.notify(f"thinking → {level_name(pick)} for {model}")
 
     # -- mock agent loop ---------------------------------------------------
 
