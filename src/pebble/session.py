@@ -1,0 +1,126 @@
+"""Sessions: one append-only JSONL file per session — a tree of entries.
+
+Storage lives under user/sessions/--<mangled cwd>--/, one folder per working
+directory, one file per session (deleting a session = deleting the file).
+Every line is one entry: {"type", "id", "parentId", "ts", …}. The file is
+the full record; buildContext() walks the current leaf back to the root and
+that path — not the file — is what the model sees.
+
+Entry types recorded now: session (metadata), user, assistant, tool_call,
+tool_result, model / thinking (switches, record-only), usage. Reserved for
+later phases: label, compaction, extension.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def sessions_dir(user_dir: Path, cwd: Path) -> Path:
+    """One folder per working directory, mangled to a safe name."""
+    return user_dir / "sessions" / f"--{re.sub(r'[^A-Za-z0-9]+', '--', str(cwd))}--"
+
+
+class Session:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.tag = path.stem.split("_")[-1][:8]
+        self.entries: list[dict] = []
+        self.leaf: str | None = None
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue  # a torn line from a crash mid-write: keep the rest
+                self.entries.append(entry)
+                self.leaf = entry["id"]
+
+    @property
+    def name(self) -> str:
+        return f"s-{self.tag}"
+
+    @classmethod
+    def create(cls, user_dir: Path, cwd: Path) -> "Session":
+        folder = sessions_dir(user_dir, cwd)
+        folder.mkdir(parents=True, exist_ok=True)
+        session = cls(folder / f"{datetime.now():%Y%m%d-%H%M%S}_{uuid.uuid4().hex[:8]}.jsonl")
+        session.append("session", cwd=str(cwd))
+        return session
+
+    def append(self, type: str, **fields: object) -> dict:
+        """One JSON line at the current leaf; append-only, nothing is rewritten."""
+        entry = {
+            "type": type,
+            "id": uuid.uuid4().hex[:12],
+            "parentId": self.leaf,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            **fields,
+        }
+        with self.path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry) + "\n")
+        self.entries.append(entry)
+        self.leaf = entry["id"]
+        return entry
+
+    def build_context(self) -> list[dict]:
+        """The root-to-leaf path as OpenAI messages — the model's context."""
+        return session_context(self.entries, self.leaf)
+
+    def last_model(self) -> dict | None:
+        """The most recent model pick recorded in this session, for resume."""
+        picks = [e for e in self.entries if e["type"] == "model"]
+        return picks[-1] if picks else None
+
+
+def load_latest(user_dir: Path, cwd: Path) -> Session | None:
+    """The newest session file for this working directory, or None."""
+    folder = sessions_dir(user_dir, cwd)
+    if not folder.exists():
+        return None
+    files = sorted(folder.glob("*.jsonl"))
+    return Session(files[-1]) if files else None
+
+
+def session_context(entries: list[dict], leaf: str | None) -> list[dict]:
+    """Walk leaf → root, reverse, map to OpenAI messages: tool_call entries
+    group into the assistant message that made them, tool_result entries
+    become role:'tool' replies. Everything record-only stays in the file,
+    not the context."""
+    by_id = {e["id"]: e for e in entries}
+    path: list[dict] = []
+    node = leaf
+    while node is not None and node in by_id:
+        path.append(by_id[node])
+        node = by_id[node]["parentId"]
+    path.reverse()
+    messages: list[dict] = []
+    assistant: dict | None = None
+    for entry in path:
+        kind = entry["type"]
+        if kind == "user":
+            messages.append({"role": "user", "content": entry["content"]})
+            assistant = None
+        elif kind == "assistant":
+            assistant = {"role": "assistant", "content": entry.get("content") or None}
+            messages.append(assistant)
+        elif kind == "tool_call" and assistant is not None:
+            assistant.setdefault("tool_calls", []).append(
+                {
+                    "id": entry["callId"],
+                    "type": "function",
+                    "function": {"name": entry["name"], "arguments": entry["arguments"]},
+                }
+            )
+        elif kind == "tool_result":
+            messages.append(
+                {"role": "tool", "tool_call_id": entry["callId"], "content": entry["content"]}
+            )
+            assistant = None
+    return messages

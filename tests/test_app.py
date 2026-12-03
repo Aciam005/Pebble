@@ -7,7 +7,9 @@ import time
 from pebble.app import PebbleApp
 from pebble.connections import save_connection
 from pebble.screens import ModelsModal, ProviderModal, ReasoningModal
-from pebble.widgets import StatusBar, ThinkingBlock, UserMessage
+from pebble.session import Session, session_context
+from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
+from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage
 from textual.widgets import Input, Markdown, OptionList, TextArea
 
 
@@ -28,7 +30,7 @@ def _connected_app(user_dir, model="gpt-oss:20b"):
 async def test_prompt_streams_reasoning_reply_and_usage(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "pebble.app.stream_chat",
-        lambda conn, model, messages, effort=None, stop=None: iter(
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
             [
                 ("reasoning", "Need to say hello."),
                 ("content", "Hello "),
@@ -51,7 +53,7 @@ async def test_prompt_streams_reasoning_reply_and_usage(tmp_path, monkeypatch):
         # CollapsibleTitle (also a Static), and reasoning vanished on collapse
         assert str(block.query_one(".dim-italic").content) == "Need to say hello."
         assert block.collapsed is True  # folded once the reply lands
-        assert app.history == [
+        assert app.session.build_context() == [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "Hello there."},
         ]
@@ -64,9 +66,11 @@ async def test_prompt_streams_reasoning_reply_and_usage(tmp_path, monkeypatch):
 
 async def test_history_carries_the_previous_turn(tmp_path, monkeypatch):
     calls = []
+    seen_tools = []
 
-    def fake(conn, model, messages, effort=None, stop=None):
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
         calls.append([dict(m) for m in messages])
+        seen_tools.append(tools)
         yield ("content", f"reply {len(calls)}")
         yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
 
@@ -81,17 +85,19 @@ async def test_history_carries_the_previous_turn(tmp_path, monkeypatch):
         await pilot.press("enter")
         await app.workers.wait_for_complete()
 
-        assert calls[0] == [{"role": "user", "content": "first"}]
-        assert calls[1] == [
-            {"role": "user", "content": "first"},
-            {"role": "assistant", "content": "reply 1"},
-            {"role": "user", "content": "second"},
-        ]
+        # every request leads with the system prompt + AGENTS.md and the schemas
+        assert calls[0][0]["role"] == "system"
+        assert calls[0][0]["content"].startswith("You are an expert coding assistant")
+        assert "# AGENTS.md" in calls[0][0]["content"]
+        assert seen_tools == [TOOLS, TOOLS]
+        assert calls[0][-1] == {"role": "user", "content": "first"}
+        assert [m["role"] for m in calls[1]] == ["system", "user", "assistant", "user"]
+        assert calls[1][-1] == {"role": "user", "content": "second"}
         assert app.tokens_in == 2  # session totals accumulate across responses
 
 
 async def test_escape_stops_the_stream(tmp_path, monkeypatch):
-    def slow(conn, model, messages, effort=None, stop=None):
+    def slow(conn, model, messages, effort=None, stop=None, tools=None):
         for i in range(50):
             time.sleep(0.02)
             yield ("content", f"piece{i} ")
@@ -118,7 +124,7 @@ async def test_prompt_without_a_model_is_rejected(tmp_path):
         await pilot.pause()
 
         assert len(app.query(UserMessage)) == 0  # not even echoed
-        assert app.history == []
+        assert app.session.build_context() == []
         assert app._worker is None  # no request was started
 
 
@@ -369,3 +375,215 @@ async def test_connect_escape_closes_menu_without_saving(tmp_path):
 
         assert not isinstance(app.screen, ProviderModal)
         assert not (tmp_path / "user" / "connections.json").exists()
+
+
+# -- tools: coercion, validation, execution ---------------------------------
+
+
+def test_coerce_fixes_loose_model_output():
+    read = TOOLS_BY_NAME["read"]
+    assert coerce({"path": "f.txt", "limit": "50"}, read)["limit"] == 50
+    assert coerce({"path": "f.txt", "offset": None}, read) == {"path": "f.txt"}
+    bash = TOOLS_BY_NAME["bash"]
+    assert coerce({"command": "ls", "timeout": "10"}, bash)["timeout"] == 10
+
+
+def test_validate_reports_terse_errors():
+    read = TOOLS_BY_NAME["read"]
+    assert validate({"limit": "still a string"}, read) == [
+        "path: missing",
+        "limit: expected number, got string",
+    ]
+    edit = TOOLS_BY_NAME["edit"]
+    assert validate({"path": "f", "edits": [{"oldText": "x"}]}, edit) == [
+        "edits[0].newText: missing"
+    ]
+
+
+def test_execute_read_write_edit_bash(tmp_path):
+    assert execute("write", {"path": "a.txt", "content": "one\ntwo"}, tmp_path) == (
+        f"wrote {tmp_path / 'a.txt'} (2 lines)"
+    )
+    assert execute("read", {"path": "a.txt"}, tmp_path) == "1: one\n2: two"
+    assert execute("read", {"path": "a.txt", "offset": 2, "limit": 1}, tmp_path) == "2: two"
+    assert execute(
+        "edit", {"path": "a.txt", "edits": [{"oldText": "one", "newText": "ONE"}]}, tmp_path
+    ) == f"edited {tmp_path / 'a.txt'} (1 edit)"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "ONE\ntwo"
+    assert "hi" in execute("bash", {"command": "echo hi"}, tmp_path)
+    assert "file not found" in execute("read", {"path": "nope.txt"}, tmp_path)
+    assert "not found in" in execute(
+        "edit", {"path": "a.txt", "edits": [{"oldText": "zzz", "newText": "x"}]}, tmp_path
+    )
+    assert execute("read", {"path": "pic.png"}, tmp_path) == "images are not supported yet"
+
+
+# -- sessions: the JSONL tree ------------------------------------------------
+
+
+def test_session_context_walks_the_leaf_to_root_path():
+    entries = [
+        {"type": "session", "id": "root", "parentId": None},
+        {"type": "user", "id": "u1", "parentId": "root", "content": "a"},
+        {"type": "assistant", "id": "a1", "parentId": "u1", "content": "r1"},
+        {"type": "user", "id": "u2", "parentId": "a1", "content": "b"},
+        {"type": "assistant", "id": "a2", "parentId": "u2", "content": "r2"},
+        {"type": "user", "id": "leaf_a", "parentId": "a2", "content": "c"},
+        {"type": "user", "id": "leaf_b", "parentId": "a2", "content": "d"},
+    ]
+    assert [m["content"] for m in session_context(entries, "leaf_a")] == [
+        "a", "r1", "b", "r2", "c",
+    ]
+    assert [m["content"] for m in session_context(entries, "leaf_b")] == [
+        "a", "r1", "b", "r2", "d",
+    ]
+
+
+def test_tool_entries_group_into_openai_messages():
+    entries = [
+        {"type": "user", "id": "u", "parentId": None, "content": "go"},
+        {"type": "assistant", "id": "a", "parentId": "u", "content": ""},
+        {"type": "tool_call", "id": "t", "parentId": "a", "callId": "call_1",
+         "name": "read", "arguments": "{}"},
+        {"type": "tool_result", "id": "r", "parentId": "t", "callId": "call_1",
+         "content": "out"},
+        {"type": "assistant", "id": "f", "parentId": "r", "content": "final"},
+    ]
+    assert session_context(entries, "f") == [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "out"},
+        {"role": "assistant", "content": "final"},
+    ]
+
+
+# -- the agent loop ----------------------------------------------------------
+
+
+async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
+    target = tmp_path / "note.txt"
+    calls = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        if len(calls) == 1:
+            yield ("tool_call", {"id": "call_1", "name": "write", "arguments": json.dumps(
+                {"path": str(target), "content": "hi"})})
+            yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+        else:
+            yield ("content", "written")
+            yield ("usage", {"prompt_tokens": 2, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("make a note")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert target.read_text(encoding="utf-8") == "hi"
+        # the call hangs off the assistant message that made it
+        assistant = next(m for m in calls[1] if m["role"] == "assistant" and m.get("tool_calls"))
+        assert assistant["tool_calls"][0]["function"]["name"] == "write"
+        # the result reached the next request as a role:"tool" message
+        assert [m for m in calls[1] if m.get("role") == "tool"] == [
+            {"role": "tool", "tool_call_id": "call_1", "content": f"wrote {target} (1 line)"}
+        ]
+        assert len(app.query(ToolCall)) == 1  # rendered in the transcript
+        assert app.query_one(Markdown).source == "written"
+        # the file records the whole exchange, append-only — usage per streamed
+        # response, the tool turn between them, the final reply last
+        lines = [json.loads(line) for line in
+                 app.session.path.read_text(encoding="utf-8").splitlines()]
+        assert [e["type"] for e in lines] == [
+            "session", "user", "usage", "assistant", "tool_call", "tool_result",
+            "usage", "assistant",
+        ]
+
+
+async def test_validation_failure_is_fed_back_not_executed(tmp_path, monkeypatch):
+    target = tmp_path / "never.txt"
+    calls = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        if len(calls) == 1:
+            yield ("tool_call", {"id": "c", "name": "write", "arguments": json.dumps(
+                {"path": str(target), "content": 5})})
+        else:
+            yield ("content", "ok")
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("try")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert not target.exists()  # the tool never ran
+        feedback = [m for m in calls[1] if m.get("role") == "tool"][0]["content"]
+        assert feedback == "content: expected string, got number"
+
+
+async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
+    calls = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        yield ("content", f"reply {len(calls)}")
+        yield ("usage", {"prompt_tokens": 3, "completion_tokens": 4})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    user_dir = tmp_path / "user"
+    app = _connected_app(user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+    resumed = _connected_app(user_dir)
+    async with resumed.run_test() as pilot:
+        # the previous turn is back: in the context and in the transcript
+        assert resumed.session.build_context() == [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "reply 1"},
+        ]
+        assert len(resumed.query(UserMessage)) == 1
+        # and the next request carries it
+        editor = resumed.query_one("#prompt", TextArea)
+        editor.load_text("again")
+        await pilot.press("enter")
+        await resumed.workers.wait_for_complete()
+        assert [m["role"] for m in calls[1]] == ["system", "user", "assistant", "user"]
+
+
+async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [("content", "reply"), ("usage", {"prompt_tokens": 3, "completion_tokens": 4})]
+        ),
+    )
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        old = app.session
+
+        editor.load_text("/new")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.session is not old
+        assert app.session.build_context() == []
+        assert app.tokens_in == 0
+        assert app.session.last_model() is not None  # the pick carries over
+        assert app.session.last_model()["model"] == "gpt-oss:20b"
