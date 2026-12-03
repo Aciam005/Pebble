@@ -180,6 +180,5 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-
-# User folder
+# Pebble user data (saved API connections)
 user/
