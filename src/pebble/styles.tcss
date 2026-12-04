@@ -120,6 +120,10 @@ ModalScreen {
     width: 1fr;
     padding: 0 1;
 }
+#status .ctx {
+    width: auto;  /* children of a Horizontal need explicit widths */
+    padding: 0 1;
+}
 #status .cwd {
     width: auto;
     padding: 0 1;

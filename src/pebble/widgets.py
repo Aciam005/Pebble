@@ -91,12 +91,32 @@ class ToolCall(Collapsible):
         )
 
 
+CONTEXT_LIMIT = 500_000  # shortcut: pegged for all models — per-model limits when providers expose them
+
+
+def context_bar(used: int | None) -> str:
+    """The footer's context gauge: the last request's tokens against the
+    peg — blue under half, amber under 80%, red past it, so the bar
+    itself says when to /new. None = no request served yet."""
+    if used is None:
+        return "ctx [░░░░░░░░░░] [dim]—[/]"
+    cells = round(min(used, CONTEXT_LIMIT) / CONTEXT_LIMIT * 10)
+    color = (
+        "#f26d6d" if used >= CONTEXT_LIMIT * 0.8
+        else "#d29a3a" if used >= CONTEXT_LIMIT * 0.5
+        else "#9ecbff"
+    )
+    count = f"{used // 1000}k" if used >= 1000 else str(used)
+    return f"ctx [{color}]{'█' * cells}[/][dim]{'░' * (10 - cells)}[/] {count}/500k"
+
+
 class StatusBar(Horizontal):
-    """Footer: session, model, usage on the left — the working directory
-    pinned to the right corner."""
+    """Footer: session, model, usage on the left — the context gauge and
+    the working directory pinned to the right corner."""
 
     def compose(self) -> ComposeResult:
         yield Static(classes="stats")
+        yield Static(classes="ctx")
         yield Static(classes="cwd")
 
     def render_stats(
@@ -108,6 +128,7 @@ class StatusBar(Horizontal):
         tokens_in: int,
         tokens_out: int,
         tok_s: float | None,
+        ctx_tokens: int | None,
     ) -> None:
         speed = "—" if tok_s is None else f"{tok_s:.1f}"
         self.last_stats = (  # shortcut: $0.00 until a provider exposes prices by API
@@ -117,6 +138,7 @@ class StatusBar(Horizontal):
             f"thinking: [b]{thinking}[/]"
         )
         self.query_one(".stats", Static).update(self.last_stats)
+        self.query_one(".ctx", Static).update(context_bar(ctx_tokens))
         self.query_one(".cwd", Static).update(f"[dim]{plain(cwd)}[/]")
 
 

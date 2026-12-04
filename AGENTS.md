@@ -16,7 +16,11 @@ banner shed its mock-era "loaded" line. Third pass: the transcript's loading-dot
 is gone — a spinning-diamond working bar (a random phrase from `user/spinner_texts.json`)
 runs above the editor while the model works, the footer's token and speed counters resume
 with the session file, and drag-selecting text copies it on release (toast top-right).
-Prices land later.
+Session pass: `/sessions` opens a picker of every session, grouped by working folder
+(the current one leads and is marked) — type filters by name, a pick in another folder
+moves the cwd there without relocating the current session — and the footer gained a
+context gauge: the last request's prompt tokens against a 500k peg, blue/amber/red by
+load. Prices land later.
 
 
 ## Commands
@@ -31,13 +35,13 @@ uv run pytest    # run the tests
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide, the footer restore on mount, and the select-to-copy handler |
-| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/context` category breakdown |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`, `user/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
 | `src/pebble/__init__.py` | Package marker only |
 | `pyproject.toml` | uv project, `pebble` entry point, dev deps |
@@ -55,10 +59,16 @@ uv run pytest    # run the tests
   `/thinking` menu with its generic fallback, Shift+Tab staying dead, the `/context` rows,
   the working bar shown mid-stream and hidden after (its phrase rendered beside the
   diamond), the footer restoring from the file
-  across a restart, select-to-copy with its plain-click no-op, and toasts docking
+  across a restart, the `/sessions` menu (the current folder's group first and marked,
+  a cross-folder pick chdirs and resumes — search filters, Escape keeps the session, the
+  current session is a no-op, a streaming response refuses the switch), the footer's
+  context bar (the last request's size, rendered region order, reset on `/new` and
+  restore on resume), select-to-copy with its plain-click no-op, and toasts docking
   top-right). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
   the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
-  coercion/validation/execution, the session tree (including `usage_totals`), and the markup
+  coercion/validation/execution, the session tree (including `usage_totals`,
+  `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), the context bar's fill and
+  thresholds, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
   unit-tested directly.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
@@ -200,4 +210,21 @@ uv run pytest    # run the tests
   headless runs mount no rack by default; the test imports `Toast` from Textual's private
   `textual.widgets._toast` — it has no public export, so a major Textual bump needs a
   look there).
+- **A session switch groups by the record, never the mangled folder names**:
+  `all_sessions()` keys each file by the cwd its own entries name (newest `cd` → the
+  `session` origin — the disk folder name is lossy), the modal leads with the current
+  folder's group (marked, current session flagged), everyone else by recent activity, and
+  a pick in another folder `os.chdir`s there *without* moving the abandoned session (its
+  folder is where it belongs — `/cd` relocates a session, a switch leaves it). While a
+  response streams, `/sessions` refuses — a swapped `self.session` would append the
+  in-flight reply into the wrong file.
+  `test_sessions_menu_resumes_across_folders` pins the flow.
+- **The footer's context bar is the API's own count**: the last `usage` entry's
+  `promptTokens` (`last_prompt_tokens`, not the running sum) against a 500k peg
+  (`CONTEXT_LIMIT`; shortcut: per-model limits when providers expose them), blue under
+  half / amber under 80% / red past it so the bar says when to `/new`. Unknown before a
+  session's first reply renders `—`, never a fake 0; restored on resume, reset on `/new`.
+  OptionList prompts are markup-parsed — the sessions menu runs every title and path
+  through `plain()` (`test_footer_context_bar_tracks_the_last_request` pins value, order,
+  reset; `test_context_bar_fills_and_warns_by_load` the thresholds).
 

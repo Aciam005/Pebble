@@ -38,8 +38,15 @@ from .connections import (
     save_last_model,
     save_model_reasoning,
 )
-from .screens import ConnectModal, ContextModal, ModelsModal, ProviderModal, ReasoningModal
-from .session import Session, load_latest
+from .screens import (
+    ConnectModal,
+    ContextModal,
+    ModelsModal,
+    ProviderModal,
+    ReasoningModal,
+    SessionsModal,
+)
+from .session import Session, all_sessions, load_latest
 from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
     THINKING_LEVELS,
@@ -58,6 +65,7 @@ COMMANDS = {  # name -> help
     "/connect": "add an API connection",
     "/context": "show what the model sees",
     "/models": "pick from all connections",
+    "/sessions": "resume a past session",
     "/thinking": "pick thinking level",
     "/new": "start a fresh session",
     "/help": "show keys",
@@ -91,6 +99,7 @@ class PebbleApp(App[None]):
         self.tokens_in = 0  # session totals since /new
         self.tokens_out = 0
         self.tok_s: float | None = None  # last response's generation speed
+        self.ctx_tokens: int | None = None  # last request's context size (footer bar)
         self._worker = None
         self._stop: threading.Event | None = None
         self._palette_names: list[str] = []  # the palette's real commands, by row
@@ -114,6 +123,7 @@ class PebbleApp(App[None]):
         self._spinner_texts = load_spinner_texts(self.user_dir)
         # the footer resumes from the file: usage lines carry the totals
         self.tokens_in, self.tokens_out, self.tok_s = self.session.usage_totals()
+        self.ctx_tokens = self.session.last_prompt_tokens()
         self._restore_model()
         self.query_one("#palette", OptionList).display = False
         await self._replay()
@@ -168,6 +178,7 @@ class PebbleApp(App[None]):
             tokens_in=self.tokens_in,
             tokens_out=self.tokens_out,
             tok_s=self.tok_s,
+            ctx_tokens=self.ctx_tokens,
         )
 
     # -- input ------------------------------------------------------------
@@ -240,6 +251,13 @@ class PebbleApp(App[None]):
                 self.notify("no model — run /models first", severity="error")
                 return
             self.run_worker(self._thinking_flow())
+        elif name == "/sessions":
+            if self._worker is not None and not self._worker.is_finished:
+                # a mid-stream session swap would append the in-flight reply
+                # into the wrong file — Escape stops the stream first
+                self.notify("a response is streaming — escape to stop it first", severity="error")
+                return
+            self.run_worker(self._sessions_flow())
         elif name == "/new":
             transcript = self.query_one("#transcript", VerticalScroll)
             for child in list(transcript.children):
@@ -256,6 +274,7 @@ class PebbleApp(App[None]):
             self.tokens_in = 0
             self.tokens_out = 0
             self.tok_s = None
+            self.ctx_tokens = None
             self.apply_thinking_level()
             self.notify(f"new session {self.session.name}")
         elif name == "/cd":
@@ -360,6 +379,46 @@ class PebbleApp(App[None]):
             self.notify(f"thinking → {level_name(pick)} for {plain(model)}")
             self.apply_thinking_level()
         self.query_one("#prompt", PromptInput).focus()
+
+    async def _sessions_flow(self) -> None:
+        """Worker: pick any past session — the current folder's group
+        always leads the menu."""
+        try:
+            pick = await self.push_screen_wait(
+                SessionsModal(all_sessions(self.user_dir), self.session)
+            )
+        except asyncio.CancelledError:
+            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        if pick is not None:
+            await self._switch_session(pick)
+        self.query_one("#prompt", PromptInput).focus()
+
+    async def _switch_session(self, session: Session) -> None:
+        """Resume a picked session: a different folder moves the cwd — the
+        current session is NOT relocated (its folder is where it belongs;
+        /cd moves a session, a switch leaves it) — then the file resumes
+        the way on_mount does."""
+        if session.path == self.session.path:
+            self.notify(f"already on {session.name}")
+            return
+        folder = Path(session.cwd)
+        if folder != Path.cwd():
+            if not folder.is_dir():
+                self.notify(f"folder is gone: {plain(str(folder))}", severity="error")
+                return
+            os.chdir(folder)
+        transcript = self.query_one("#transcript", VerticalScroll)
+        for child in list(transcript.children):
+            await child.remove()
+        await self.say(Banner())
+        self.session = session
+        self.tokens_in, self.tokens_out, self.tok_s = session.usage_totals()
+        self.ctx_tokens = session.last_prompt_tokens()
+        self._restore_model()
+        await self._replay()
+        if len(session.entries) > 1:
+            self.notify(f"resumed {session.name}")
+        self.apply_thinking_level()  # ends in refresh_status — the footer follows
 
     # -- chat loop ---------------------------------------------------------
 
@@ -529,6 +588,7 @@ class PebbleApp(App[None]):
             return
         self.tokens_in += usage.get("prompt_tokens") or 0
         self.tokens_out += usage.get("completion_tokens") or 0
+        self.ctx_tokens = usage.get("prompt_tokens")
         tok_s = None
         if gen_start is not None and usage.get("completion_tokens"):
             elapsed = time.perf_counter() - gen_start
