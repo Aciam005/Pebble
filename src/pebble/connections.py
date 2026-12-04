@@ -1,4 +1,4 @@
-"""Connections to OpenAI-compatible endpoints, stored in user/connections.json.
+"""Connections to OpenAI-compatible endpoints, stored in ~/.pebble/connections.json.
 
 A connection is a plain dict — the integration surface for the later chat phase:
     {"api_url", "api_key", "name", "reasoning_effort", "profile"}
@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 REASONING_EFFORT = "high"  # default saved per connection; chat requests will send it
 
-SPINNER_TEXTS = (  # seeded into user/spinner_texts.json — edit the file to customize the bar
+SPINNER_TEXTS = (  # seeded into ~/.pebble/spinner_texts.json — edit the file to customize the bar
     "Cogitating...",
     "Hitting Keyboards...",
     "Slamming head against wall...",
@@ -43,8 +43,8 @@ def connections_path(user_dir: Path) -> Path:
 
 
 def ensure_user_dir(user_dir: Path) -> None:
-    """user/ on first launch, plus its skills/ folder — an empty, discoverable
-    place to drop skills into."""
+    """The home (~/.pebble by default) on first launch, plus its skills/ folder —
+    an empty, discoverable place to drop skills into."""
     user_dir.mkdir(parents=True, exist_ok=True)
     (user_dir / "skills").mkdir(exist_ok=True)
 
@@ -78,7 +78,7 @@ def spinner_texts_path(user_dir: Path) -> Path:
 
 
 def load_spinner_texts(user_dir: Path) -> list[str]:
-    """The working bar's phrases: user/spinner_texts.json, seeded with the
+    """The working bar's phrases: ~/.pebble/spinner_texts.json, seeded with the
     defaults on first launch. A missing, corrupt, or emptied file never
     blocks a boot — the defaults serve."""
     path = spinner_texts_path(user_dir)

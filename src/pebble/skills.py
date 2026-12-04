@@ -1,4 +1,4 @@
-"""Skills: user/skills/<folder>/SKILL.md — Anthropic's skill standard.
+"""Skills: ~/.pebble/skills/<folder>/SKILL.md — Anthropic's skill standard.
 
 A skill is a folder; SKILL.md's `---` frontmatter carries the metadata
 (name, description) and the file itself is the instructions. The system
@@ -17,7 +17,7 @@ SKILL_TOKEN = re.compile(r"/skill:([\w-]+)")  # how a prompt names a skill
 
 
 def load_skills(user_dir: Path) -> list[dict]:
-    """Every user/skills/<folder>/SKILL.md, as data: the folder name drives
+    """Every ~/.pebble/skills/<folder>/SKILL.md, as data: the folder name drives
     the /skill: command, the frontmatter names and describes it. Folders
     without a SKILL.md, names a command can't carry, or unreadable files
     are skipped — never a boot crash."""

@@ -182,6 +182,12 @@ def test_context_bar_fills_and_warns_by_load():
     assert over.count("█") == 10 and "░" not in over  # capped at the peg
 
 
+def test_user_dir_defaults_to_the_global_home():
+    # one install serves every folder: storage lives in ~/.pebble (like
+    # ~/.claude), the cwd only names where the work happens
+    assert PebbleApp().user_dir == Path.home() / ".pebble"
+
+
 async def test_footer_context_bar_tracks_the_last_request(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "pebble.app.stream_chat",

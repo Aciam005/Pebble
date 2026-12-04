@@ -8,22 +8,39 @@ with its cloud URL `https://ollama.com/v1` prefilled), prompts stream replies fr
 `POST {base}/chat/completions` — reasoning live in a thinking block, the answer in markdown,
 token usage and a context gauge in the footer — and tool calls (`read` / `write` / `edit` / `bash`) execute for
 real, their results feeding back into the stream. Sessions are append-only JSONL trees in
-`user/sessions/`, resumed on launch; the last model pick returns on every start-up,
+`~/.pebble/sessions/`, resumed on launch; the last model pick returns on every start-up,
 `/cd` moves the working directory (the current session moves with it), and `/sessions`
 resumes any past session from a menu grouped by working folder (the current one first).
 `/thinking` picks
 the level from a menu, `/context` shows what the model sees. Skills — folders in
-`user/skills/` — become `/skill:<name>` commands, and the model can load them itself
+`~/.pebble/skills/` — become `/skill:<name>` commands, and the model can load them itself
 from the system prompt's index. While the model works, a
-spinning-diamond bar (a random phrase from `user/spinner_texts.json`) runs above the
+spinning-diamond bar (a random phrase from `~/.pebble/spinner_texts.json`) runs above the
 editor, and drag-selecting text copies it on release.
 
 ## Run
+
+Dev, from the repo:
 
 ```
 uv sync
 uv run pebble
 ```
+
+Or install it once as a global `pb` — callable from any folder, like `claude`:
+
+```
+uv tool install --editable .
+pb
+```
+
+`pb` not found in a new terminal? Run `uv tool update-shell` once. The install is
+**editable** — it runs this checkout live, so code changes apply on the next launch with
+nothing to re-run; only a changed dependency or a new `[project.scripts]` entry point
+needs `uv tool install --editable . --force` again.
+
+State lives in `~/.pebble/`, created on first launch: connections and skills follow you
+into every folder, sessions are kept per folder.
 
 ## Keys
 
@@ -50,20 +67,20 @@ uv run pebble
 | `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, skills, session, tools — sizes, counts, a share bar |
 | `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (a session's first prompt); picking one from another folder changes the working directory to match it |
 | `/cd` | change the working directory (relative or absolute); tools, `AGENTS.md`, and the current session follow it |
-| `/skill:<name>` | load a skill from `user/skills/` — bare, with a prompt (`/skill:pancakes make pancakes`), or named mid-prompt (`I want /skill:pancakes make pancakes`); the skill's instructions join the conversation, then the model answers |
+| `/skill:<name>` | load a skill from `~/.pebble/skills/` — bare, with a prompt (`/skill:pancakes make pancakes`), or named mid-prompt (`I want /skill:pancakes make pancakes`); the skill's instructions join the conversation, then the model answers |
 
-Connections are stored in `user/` in the project path — created at startup, gitignored —
-with `reasoning_effort` saved as `high`; a remembered per-model pick overrides it per
+Connections are stored in `~/.pebble/` — the global home, created at startup — with
+`reasoning_effort` saved as `high`; a remembered per-model pick overrides it per
 request. Ollama thinking-level picks are remembered per connection + model in
-`user/model_prefs.json`, and the last picked model in `user/last_model.json` — it returns
-on the next start-up and on `/new`.
+`~/.pebble/model_prefs.json`, and the last picked model in `~/.pebble/last_model.json` —
+it returns on the next start-up and on `/new`.
 
 ## Chat
 
 Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the transcript,
 while a spinning-diamond bar works above the editor — a random phrase each agent turn
 (a fresh pick whenever the model loops through tool calls), from
-`user/spinner_texts.json` (seeded with defaults on first launch; edit the file to
+`~/.pebble/spinner_texts.json` (seeded with defaults on first launch; edit the file to
 customize). The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last
 reply's generation speed in tok/s — both restored on the next launch — and cost stays
 `$0.00` until providers expose prices by API. Between the usage and the working directory
@@ -86,7 +103,7 @@ the session's root-to-leaf path.
 
 ## Skills
 
-Drop a skill folder in `user/skills/` — the folder is created on first launch —
+Drop a skill folder in `~/.pebble/skills/` — the folder is created on first launch —
 Anthropic's skill format: a `SKILL.md` with `name`/`description` frontmatter and the
 instructions in its body, plus optional `scripts/`, `references/`, `assets/` folders.
 Skills load at startup and each becomes a `/skill:<name>` command in the palette
@@ -103,7 +120,7 @@ pick it up.
 
 ## Sessions
 
-One append-only JSONL file per session, under `user/sessions/--<cwd>--/`, organized by
+One append-only JSONL file per session, under `~/.pebble/sessions/--<cwd>--/`, organized by
 working directory. Every line is one entry (message, tool call or result, model or
 thinking-level switch, usage) linked to its parent — a tree, whose current leaf is the
 conversation. Launching Pebble resumes the newest session for the directory (the model
