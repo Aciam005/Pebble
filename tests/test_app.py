@@ -9,7 +9,21 @@ import time
 from pathlib import Path
 
 from pebble.app import COMMANDS, PebbleApp
-from pebble.connections import SPINNER_TEXTS, save_connection
+from pebble.chat import reasoning_effort, stream_chat
+from pebble.connections import (
+    REASONING_EFFORT,
+    SPINNER_TEXTS,
+    fetch_models,
+    fetch_reasoning_levels,
+    load_connections,
+    load_last_model,
+    load_model_reasoning,
+    load_spinner_texts,
+    save_connection,
+    save_last_model,
+    save_model_reasoning,
+    show_url,
+)
 from pebble.screens import (
     ContextModal,
     ModelsModal,
@@ -122,12 +136,15 @@ async def test_history_carries_the_previous_turn(tmp_path, monkeypatch):
 
 
 async def test_escape_stops_the_stream(tmp_path, monkeypatch):
-    def slow(conn, model, messages, effort=None, stop=None, tools=None):
-        for i in range(50):
-            time.sleep(0.02)
-            yield ("content", f"piece{i} ")
+    # the stream is HELD open, not timed: a 1s fake stream once finished before
+    # the escape key was processed, and the abort never landed (flaky red)
+    release = threading.Event()
 
-    monkeypatch.setattr("pebble.app.stream_chat", slow)
+    def held(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)
+        yield ("content", "done")
+
+    monkeypatch.setattr("pebble.app.stream_chat", held)
     app = _connected_app(tmp_path / "user")
     async with app.run_test() as pilot:
         editor = app.query_one("#prompt", TextArea)
@@ -135,9 +152,14 @@ async def test_escape_stops_the_stream(tmp_path, monkeypatch):
         await pilot.press("enter")
         await pilot.pause()
         await pilot.press("escape")
-        await pilot.pause()
+        for _ in range(100):  # the abort row mounts asynchronously
+            if app.query(".aborted"):
+                break
+            await pilot.pause(0.02)
 
         assert len(app.query(".aborted")) == 1
+        release.set()
+        await app.workers.wait_for_complete()
 
 
 async def test_working_bar_shows_a_phrase_and_hides_when_done(tmp_path, monkeypatch):
@@ -1334,3 +1356,249 @@ async def test_toasts_land_top_right(tmp_path):
         toast = app.screen.query_one(Toast)
         assert toast.region.y <= 3  # the top rows, not the bottom default
         assert toast.region.right >= 70  # right-aligned on the 80-wide test screen
+
+
+# -- chat: the SSE request itself (urlopen faked — no network) ---------------
+
+
+class _FakeResponse:
+    """What stream_chat / fetch_* need from urlopen: a context-managed,
+    iterable, readable byte source."""
+
+    def __init__(self, raw: list[bytes]):
+        self._raw = raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        return iter(self._raw)
+
+    def read(self) -> bytes:
+        return b"".join(self._raw)
+
+
+def _sse(lines: list[str]) -> list[bytes]:
+    return [f"{line}\n".encode("utf-8") for line in lines]
+
+
+def test_stream_chat_parses_the_sse_stream(monkeypatch):
+    requests = []
+
+    def fake_urlopen(req, timeout=None):
+        requests.append(req)
+        return _FakeResponse(
+            _sse(
+                [
+                    ": keepalive comment",
+                    "data: {\"usage\": {\"prompt_tokens\": 7, \"completion_tokens\": 3}}",
+                    "data: {\"choices\": [{\"delta\": {\"reasoning\": \"step one\"}}]}",
+                    "data: {\"choices\": [{\"delta\": {\"reasoning_content\": \" step two\"}}]}",
+                    "data: {\"choices\": [{\"delta\": {\"content\": \"hel\"}}]}",
+                    "data: {\"choices\": [{\"delta\": {\"content\": \"lo\"}}]}",
+                    "data: [DONE]",
+                ]
+            )
+        )
+
+    monkeypatch.setattr("pebble.chat.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://api.example.com/v1/", "api_key": "key"}
+    events = list(
+        stream_chat(conn, "m", [{"role": "user", "content": "hi"}], effort="high")
+    )
+
+    assert events == [
+        ("usage", {"prompt_tokens": 7, "completion_tokens": 3}),
+        ("reasoning", "step one"),
+        ("reasoning", " step two"),
+        ("content", "hel"),
+        ("content", "lo"),
+    ]
+
+    req = requests[0]
+    assert req.full_url == "https://api.example.com/v1/chat/completions"
+    assert req.get_header("Authorization") == "Bearer key"
+    payload = json.loads(req.data.decode("utf-8"))
+    assert payload["model"] == "m"
+    assert payload["stream"] is True
+    assert payload["stream_options"] == {"include_usage": True}
+    assert payload["reasoning_effort"] == "high"
+    assert "tools" not in payload  # no tool schemas, no tool_choice sent
+
+
+def test_stream_chat_accumulates_tool_call_fragments_per_index(monkeypatch):
+    requests = []
+
+    def delta(tool_calls):
+        return json.dumps({"choices": [{"delta": {"tool_calls": tool_calls}}]})
+
+    fragments = [
+        delta([{"index": 1, "id": "call-2", "function": {"name": "write"}}]),
+        delta([{"index": 1, "function": {"arguments": '{"path"'}}]),
+        delta([{"index": 0, "id": "call-1", "function": {"name": "read"}}]),
+        delta([{"index": 1, "function": {"arguments": ': "f"}'}}]),
+        delta([{"index": 0, "function": {"arguments": '{"path": "a"}'}}]),
+        "[DONE]",
+    ]
+
+    def fake_urlopen(req, timeout=None):
+        requests.append(req)
+        return _FakeResponse(_sse([f"data: {line}" for line in fragments]))
+
+    monkeypatch.setattr("pebble.chat.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://api.example.com/v1", "api_key": ""}
+    events = list(
+        stream_chat(conn, "m", [], tools=[{"name": "read", "parameters": {}}])
+    )
+
+    # complete calls, sorted by index, arguments concatenated verbatim
+    assert events == [
+        (
+            "tool_call",
+            {
+                "id": "call-1",
+                "name": "read",
+                "arguments": "{\"path\": \"a\"}",
+            },
+        ),
+        (
+            "tool_call",
+            {
+                "id": "call-2",
+                "name": "write",
+                "arguments": "{\"path\": \"f\"}",
+            },
+        ),
+    ]
+    assert "Authorization" not in requests[-1].headers  # no key, no header
+    payload = json.loads(requests[-1].data.decode("utf-8"))
+    assert payload["tools"] == [
+        {"type": "function", "function": {"name": "read", "parameters": {}}}
+    ]
+    assert "reasoning_effort" not in payload  # no effort, none sent
+
+
+def test_stream_chat_stops_at_the_event(monkeypatch):
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse(
+            _sse(
+                [
+                    "data: {\"choices\": [{\"delta\": {\"content\": \"one\"}}]}",
+                    "data: {\"choices\": [{\"delta\": {\"content\": \"two\"}}]}",
+                ]
+            )
+        )
+
+    monkeypatch.setattr("pebble.chat.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://api.example.com/v1", "api_key": ""}
+    stop = threading.Event()
+    stop.set()
+    assert list(stream_chat(conn, "m", [], stop=stop)) == []
+
+
+def test_reasoning_effort_maps_the_remembered_pick(tmp_path):
+    conn = {
+        "api_url": "https://api.example.com/v1",
+        "api_key": "",
+        "reasoning_effort": "medium",
+    }
+    assert reasoning_effort(conn, tmp_path, "m") == "medium"  # no pick: the default
+    save_model_reasoning(tmp_path, conn["api_url"], "m", True)
+    assert reasoning_effort(conn, tmp_path, "m") == "high"  # Ollama boolean on
+    save_model_reasoning(tmp_path, conn["api_url"], "m", False)
+    assert reasoning_effort(conn, tmp_path, "m") == "none"  # Ollama boolean off
+    save_model_reasoning(tmp_path, conn["api_url"], "m", "low")
+    assert reasoning_effort(conn, tmp_path, "m") == "low"  # model-defined names exact
+    save_model_reasoning(tmp_path, "https://other.example.com/v1", "m", "low")
+    assert (
+        reasoning_effort(conn, tmp_path, "other-model") == "medium"
+    )  # picks are per connection + model
+
+
+# -- connections: storage and the provider endpoints --------------------------
+
+
+def test_save_connection_dedupes_by_url_and_derives_the_name(tmp_path):
+    save_connection(tmp_path, "https://api.example.com/v1/", "key")
+    conns = save_connection(tmp_path, "https://api.example.com/v1", "key2")
+    assert len(conns) == 1  # deduped: trailing slash is the same endpoint
+    assert conns[0] == {
+        "api_url": "https://api.example.com/v1",
+        "api_key": "key2",
+        "name": "api.example.com",
+        "reasoning_effort": REASONING_EFFORT,
+        "profile": "custom",
+    }
+    assert load_connections(tmp_path) == conns  # persisted
+    assert load_connections(tmp_path / "never-created") == []  # no file: empty list
+
+
+def test_load_spinner_texts_seeds_then_survives_every_broken_file(tmp_path):
+    assert load_spinner_texts(tmp_path) == list(SPINNER_TEXTS)  # seeded on first launch
+    path = tmp_path / "spinner_texts.json"
+    assert path.exists()
+    path.write_text("{oops", encoding="utf-8")
+    assert load_spinner_texts(tmp_path) == list(SPINNER_TEXTS)  # corrupt: defaults
+    path.write_text(json.dumps(["mine", "", 5]), encoding="utf-8")
+    assert load_spinner_texts(tmp_path) == ["mine", ""]  # only the strings serve
+    path.write_text(json.dumps([]), encoding="utf-8")
+    assert load_spinner_texts(tmp_path) == list(SPINNER_TEXTS)  # emptied: defaults
+    path.write_text(json.dumps("not a list"), encoding="utf-8")
+    assert load_spinner_texts(tmp_path) == list(SPINNER_TEXTS)  # wrong type: defaults
+
+
+def test_fetch_models_lists_ids_and_derives_the_show_url(monkeypatch):
+    requests = []
+
+    def fake_urlopen(req, timeout=None):
+        requests.append(req)
+        return _FakeResponse([b'{"data": [{"id": "m1"}, {"id": "m2"}]}'])
+
+    monkeypatch.setattr("pebble.connections.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://ollama.com/v1/", "api_key": "k"}
+    assert fetch_models(conn) == ["m1", "m2"]
+    assert requests[0].full_url == "https://ollama.com/v1/models"  # trailing slash gone
+    assert requests[0].get_header("Authorization") == "Bearer k"
+    assert show_url(conn) == "https://ollama.com/api/show"  # …/v1 → origin + /api
+
+
+def test_fetch_reasoning_levels_reads_only_real_metadata(monkeypatch):
+    requests = []
+    responses = []
+
+    def fake_urlopen(req, timeout=None):
+        requests.append(req)
+        return _FakeResponse([responses.pop(0).encode("utf-8")])
+
+    monkeypatch.setattr("pebble.connections.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://ollama.com/v1", "api_key": "k"}
+
+    responses.append(json.dumps({"thinking": {"values": [False]}}))
+    assert fetch_reasoning_levels(conn, "m") is None  # explicitly unsupported
+
+    responses.append(json.dumps({}))
+    assert fetch_reasoning_levels(conn, "m") is None  # no thinking metadata
+
+    responses.append(json.dumps({"thinking": {"values": ["low", "high"], "default": "low"}}))
+    assert fetch_reasoning_levels(conn, "m") == {
+        "values": ["low", "high"],
+        "default": "low",
+    }
+    assert requests[-1].full_url == "https://ollama.com/api/show"
+    assert json.loads(requests[-1].data.decode("utf-8")) == {"model": "m"}
+    assert requests[-1].get_header("Authorization") == "Bearer k"
+
+
+def test_model_prefs_and_last_model_round_trip(tmp_path):
+    save_model_reasoning(tmp_path, "https://a.com/v1", "m", "high")
+    save_model_reasoning(tmp_path, "https://b.com/v1", "m", False)
+    assert load_model_reasoning(tmp_path, "https://a.com/v1", "m") == "high"
+    assert load_model_reasoning(tmp_path, "https://b.com/v1", "m") is False
+    assert load_model_reasoning(tmp_path, "https://a.com/v1", "other") is None
+
+    save_last_model(tmp_path, "https://a.com/v1", "m")
+    assert load_last_model(tmp_path) == {"connection": "https://a.com/v1", "model": "m"}
+    assert load_last_model(tmp_path / "fresh") is None  # no file: no pick
