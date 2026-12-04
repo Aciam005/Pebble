@@ -9,7 +9,8 @@ with its cloud URL `https://ollama.com/v1` prefilled), prompts stream replies fr
 token usage in the footer — and tool calls (`read` / `write` / `edit` / `bash`) execute for
 real, their results feeding back into the stream. Sessions are append-only JSONL trees in
 `user/sessions/`, resumed on launch; the last model pick returns on every start-up, and
-`/cd` moves the working directory (the current session moves with it).
+`/cd` moves the working directory (the current session moves with it). `/thinking` picks
+the level from a menu, `/context` shows what the model sees.
 
 ## Run
 
@@ -29,7 +30,6 @@ uv run pebble
 | `Tab` | complete the command with the selected suggestion |
 | `Ctrl+O` | expand / collapse tool output |
 | `Ctrl+T` | show / hide thinking blocks |
-| `Shift+Tab` | cycle the model's thinking level (per-model pick, editor border color) |
 | `Escape` | stop the response / close a menu |
 | `Ctrl+Q` | quit |
 
@@ -39,6 +39,8 @@ uv run pebble
 |---|---|
 | `/connect` | pick a provider profile (Ollama prefills `https://ollama.com/v1`), enter URL + key, save the connection |
 | `/models` | gather models from every connection and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
+| `/thinking` | pick the model's thinking level from the same menu the `/models` choice shows — the API's levels, or none/medium/high when unknown |
+| `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, session, tools — sizes, counts, a share bar |
 | `/cd` | change the working directory (relative or absolute); tools, `AGENTS.md`, and the current session follow it |
 
 Connections are stored in `user/` in the project path — created at startup, gitignored —
@@ -53,7 +55,7 @@ Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the tr
 The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last reply's
 generation speed in tok/s — and cost stays `$0.00` until providers expose prices by API.
 The working directory sits in the footer's right corner. The thinking level each request
-sends is the model's remembered pick (from the `/models` menu or Shift+Tab), else the
+sends is the model's remembered pick (from the `/models` or `/thinking` menu), else the
 connection's default.
 
 When the model calls a tool, Pebble coerces its arguments against the schema

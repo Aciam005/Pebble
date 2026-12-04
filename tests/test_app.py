@@ -8,10 +8,11 @@ from pathlib import Path
 
 from pebble.app import COMMANDS, PebbleApp
 from pebble.connections import save_connection
-from pebble.screens import ModelsModal, ProviderModal, ReasoningModal
+from pebble.screens import ContextModal, ModelsModal, ProviderModal, ReasoningModal
 from pebble.session import Session, session_context, sessions_dir
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
-from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage
+from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage, plain
+from textual.content import Content
 from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 
 
@@ -327,7 +328,7 @@ async def test_thinking_menu_escape_keeps_the_model_default(tmp_path, monkeypatc
         assert not (user_dir / "model_prefs.json").exists()
 
 
-async def test_shift_tab_cycles_the_models_levels_and_saves(tmp_path, monkeypatch):
+async def test_shift_tab_is_a_noop_after_a_model_pick(tmp_path, monkeypatch):
     monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
     monkeypatch.setattr(
         "pebble.app.fetch_reasoning_levels",
@@ -344,9 +345,12 @@ async def test_shift_tab_cycles_the_models_levels_and_saves(tmp_path, monkeypatc
         await pilot.press("escape")  # keep the model default; nothing remembered yet
         await app.workers.wait_for_complete()
 
-        await pilot.press("shift+tab")  # cycles the model's real levels: high → low
-        prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
-        assert prefs == {"https://ollama.com/v1|gpt-oss:20b": "low"}
+        editor = app.query_one("#prompt", TextArea)
+        await pilot.press("shift+tab")  # dead by design: Textual's default would steal focus
+        await pilot.pause()
+
+        assert app.focused is editor  # the editor keeps its keys
+        assert not (user_dir / "model_prefs.json").exists()  # and the level, untouched
 
 
 async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypatch):
@@ -364,6 +368,62 @@ async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypa
         assert app.model == "clef:27b"
         assert not isinstance(app.screen, ReasoningModal)
         assert not (user_dir / "model_prefs.json").exists()
+
+
+async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr(
+        "pebble.app.fetch_reasoning_levels",
+        lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # pick gpt-oss:20b → the thinking menu opens
+        await pilot.pause()
+        await pilot.press("escape")  # keep the model default
+        await app.workers.wait_for_complete()
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/thinking")
+        await pilot.press("enter")  # the menu again, from the cached levels
+        await pilot.pause()
+        assert isinstance(app.screen, ReasoningModal)
+        await pilot.press("escape")  # keep the current level — nothing saved
+        await app.workers.wait_for_complete()
+
+        assert not (user_dir / "model_prefs.json").exists()
+
+
+async def test_thinking_command_falls_back_to_generic_levels(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["clef:27b"])
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # metadata-less → no menu after the pick
+        await app.workers.wait_for_complete()
+        assert not isinstance(app.screen, ReasoningModal)
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/thinking")
+        await pilot.press("enter")  # the fetch finds nothing → generic none/medium/high
+        await pilot.pause()
+        assert isinstance(app.screen, ReasoningModal)
+        await pilot.press("enter")  # the highlighted generic level: none
+        await app.workers.wait_for_complete()
+
+        prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
+        assert prefs == {"https://ollama.com/v1|clef:27b": "none"}
+        last = app.session.entries[-1]
+        assert last["type"] == "thinking" and last["level"] == "none"  # recorded
+        assert "think-0" in editor.classes  # the border follows the pick
 
 
 async def test_connect_escape_closes_menu_without_saving(tmp_path):
@@ -460,6 +520,27 @@ def test_tool_entries_group_into_openai_messages():
         {"role": "tool", "tool_call_id": "call_1", "content": "out"},
         {"role": "assistant", "content": "final"},
     ]
+
+
+def test_toolcall_title_survives_a_truncated_bracket_pair():
+    """Regression: a '[System.Environment]' cut in half by the 57-char title
+    limit once swallowed the title's '[dim]' tag and orphaned its '[/]' — the
+    MarkupError killed the response worker mid-stream."""
+    args = (
+        '{"command":"powershell -NoProfile -Command \\"[System.Environment]::'
+        'OSVersion.VersionString\\""}'
+    )
+    call = ToolCall("bash", args, "Microsoft Windows NT 10.0.26300.0", 0.7)
+    title = call._title.label.plain
+    assert "[System.Envi" in title  # the truncated pair, rendered verbatim
+    assert title.endswith("(0.7s)")
+
+
+def test_plain_escapes_every_bracket_for_textual_markup():
+    # any arbitrary text — complete tags, an escaped pair, a lone closer, a
+    # trailing backslash — must render verbatim, never parse, never raise
+    hostile = "x[/]y [b]z \\[w] tail\\"
+    assert Content.from_markup(plain(hostile)).plain == hostile
 
 
 # -- the agent loop ----------------------------------------------------------
@@ -709,3 +790,38 @@ async def test_models_search_filters_as_you_type(tmp_path, monkeypatch):
         await app.workers.wait_for_complete()
 
         assert app.model == "qwen3:8b"
+
+
+async def test_context_menu_shows_the_categories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # a cwd without AGENTS.md; restored after the test
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", "Hello there."),
+                ("usage", {"prompt_tokens": 5, "completion_tokens": 2}),
+            ]
+        ),
+    )
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        editor.load_text("/context")
+        await pilot.press("enter")
+        await pilot.pause()
+        modal = app.screen
+        assert isinstance(modal, ContextModal)
+        text = "\n".join(modal.rows)
+        assert "system prompt" in text
+        assert "AGENTS.md" in text and "not found" in text
+        assert "2 messages · 1 user · 1 assistant" in text
+        assert "tools" in text and "read · write · edit · bash" in text
+        assert "total" in text
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is editor  # the editor takes its keys back

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from rich.markup import escape
-
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
@@ -12,14 +10,22 @@ from textual.widgets import Collapsible, LoadingIndicator, Static, TextArea
 THINKING_LEVELS = ("none", "medium", "high")  # generic cycle when a model's levels are unknown
 
 
+def plain(text: str) -> str:
+    """Arbitrary text made inert for Textual markup: every bracket escaped.
+    Textual treats ANY unescaped '[' as a tag start — rich's escape() only
+    neutralizes complete '[tag]' pairs, and a pair truncated mid-way (a
+    '[System.Environment]' cut by the 57-char title limit) once swallowed the
+    '[dim]' of a ToolCall title and orphaned its '[/]' -> MarkupError."""
+    return text.replace("[", "\\[")
+
+
 class Banner(Static):
-    """Startup header, Pi-style: version, loaded resources, hint."""
+    """Startup header, Pi-style: version and hint."""
 
     def __init__(self) -> None:
         super().__init__(
             "[b]Pebble[/] [dim]v0.1.0 — Agent-067[/]\n"
-            "[dim]╭ loaded: AGENTS.md, 3 skills, 1 extension[/]\n"
-            "[dim]╰ type a prompt, or / for commands — enter to send[/]",
+            "[dim]type a prompt, or / for commands — enter to send[/]",
             classes="banner",
         )
 
@@ -28,7 +34,7 @@ class UserMessage(Static):
     """A echoed user prompt."""
 
     def __init__(self, text: str) -> None:
-        super().__init__(f"[b cyan]❯[/] {escape(text)}", classes="user")
+        super().__init__(f"[b cyan]❯[/] {plain(text)}", classes="user")
 
 
 class ThinkingLine(Horizontal):
@@ -48,13 +54,13 @@ class ThinkingBlock(Collapsible):
     def __init__(self, text: str = "") -> None:
         # direct reference: query_one(Static) is ambiguous here, CollapsibleTitle
         # is also a Static (and wins the query) — the reasoning ended up in the title
-        self._body = Static(escape(text), classes="dim-italic")
+        self._body = Static(plain(text), classes="dim-italic")
         super().__init__(self._body, title="thinking", collapsed=True, classes="thinking")
         self._text = text
 
     def append(self, text: str) -> None:
         self._text += text
-        self._body.update(escape(self._text))
+        self._body.update(plain(self._text))
 
 
 class ToolCall(Collapsible):
@@ -63,8 +69,8 @@ class ToolCall(Collapsible):
     def __init__(self, tool: str, args: str, output: str, seconds: float) -> None:
         shown = args if len(args) <= 60 else args[:57] + "…"
         super().__init__(
-            Static(escape(output), classes="tool-output"),
-            title=f"{escape(tool)}  {escape(shown)}  [dim]({seconds:.1f}s)[/]",
+            Static(plain(output), classes="tool-output"),
+            title=f"{plain(tool)}  {plain(shown)}  [dim]({seconds:.1f}s)[/]",
             collapsed=True,
             classes="tool",
         )
@@ -91,12 +97,12 @@ class StatusBar(Horizontal):
         speed = "—" if tok_s is None else f"{tok_s:.1f}"
         self.last_stats = (  # shortcut: $0.00 until a provider exposes prices by API
             f"[b]{session}[/]  [dim]•[/]  "
-            f"{escape(model)}  [dim]•[/]  ↑[b]{tokens_in:,}[/] ↓[b]{tokens_out:,}[/] tok"
+            f"{plain(model)}  [dim]•[/]  ↑[b]{tokens_in:,}[/] ↓[b]{tokens_out:,}[/] tok"
             f"  [dim]•[/]  [b]{speed}[/] tok/s  [dim]•[/]  $0.00  [dim]•[/]  "
             f"thinking: [b]{thinking}[/]"
         )
         self.query_one(".stats", Static).update(self.last_stats)
-        self.query_one(".cwd", Static).update(f"[dim]{escape(cwd)}[/]")
+        self.query_one(".cwd", Static).update(f"[dim]{plain(cwd)}[/]")
 
 
 class PromptInput(TextArea):
@@ -109,7 +115,13 @@ class PromptInput(TextArea):
         Binding("up", "palette_up", show=False, priority=True),
         Binding("down", "palette_down", show=False, priority=True),
         Binding("tab", "palette_tab", show=False, priority=True),
+        # a dead binding, not decoration: Textual's Screen binds shift+tab to
+        # focus_previous — without this the editor would lose focus to the transcript
+        Binding("shift+tab", "noop", show=False, priority=True),
     ]
+
+    def action_noop(self) -> None:
+        pass
 
     async def action_submit(self) -> None:
         await self.app.submit_prompt()

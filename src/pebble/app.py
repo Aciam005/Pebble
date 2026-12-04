@@ -17,7 +17,6 @@ import threading
 import time
 from pathlib import Path
 
-from rich.markup import escape
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
@@ -37,7 +36,7 @@ from .connections import (
     save_last_model,
     save_model_reasoning,
 )
-from .screens import ConnectModal, ModelsModal, ProviderModal, ReasoningModal
+from .screens import ConnectModal, ContextModal, ModelsModal, ProviderModal, ReasoningModal
 from .session import Session, load_latest
 from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
@@ -49,13 +48,15 @@ from .widgets import (
     ThinkingLine,
     ToolCall,
     UserMessage,
+    plain,
 )
 
 COMMANDS = {  # name -> help
     "/cd": "change working directory",
     "/connect": "add an API connection",
+    "/context": "show what the model sees",
     "/models": "pick from all connections",
-    "/thinking": "cycle thinking level",
+    "/thinking": "pick thinking level",
     "/new": "start a fresh session",
     "/help": "show keys",
 }
@@ -71,7 +72,6 @@ class PebbleApp(App[None]):
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+o", "toggle_tools", "Tool output", priority=True),
         Binding("ctrl+t", "toggle_thinking", "Thinking", priority=True),
-        Binding("shift+tab", "cycle_thinking", "Thinking level", priority=True),
         # escape stays non-priority: app priority bindings run before screen
         # bindings, and the modal screens must win Escape to close
         Binding("escape", "abort", "Stop", show=False),
@@ -221,13 +221,18 @@ class PebbleApp(App[None]):
         name = text.split()[0]
         if name == "/connect":
             self.run_worker(self._connect_flow())
+        elif name == "/context":
+            self.push_screen(ContextModal(self._context_rows()))
         elif name == "/models":
             if not self.connections:
                 self.notify("no connections yet — run /connect first", severity="error")
                 return
             self.run_worker(self._models_flow())
         elif name == "/thinking":
-            self.action_cycle_thinking()
+            if not (self.model and self.model_conn):
+                self.notify("no model — run /models first", severity="error")
+                return
+            self.run_worker(self._thinking_flow())
         elif name == "/new":
             transcript = self.query_one("#transcript", VerticalScroll)
             for child in list(transcript.children):
@@ -253,19 +258,19 @@ class PebbleApp(App[None]):
                 return
             path = Path(arg).expanduser().resolve()
             if not path.is_dir():
-                self.notify(f"not a directory: {arg}", severity="error")
+                self.notify(f"not a directory: {plain(arg)}", severity="error")
                 return
             os.chdir(path)
             self.session.move(self.user_dir, path)
             self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
-            self.notify(f"cwd → {path}")
+            self.notify(f"cwd → {plain(str(path))}")
         elif name == "/help":
             self.notify(
                 "enter send · shift+enter newline · ctrl+o tools · ctrl+t thinking "
-                "· shift+tab level · escape stop · ctrl+q quit"
+                "· escape stop · ctrl+q quit"
             )
         else:
-            self.notify(f"unknown command: {name}", severity="error")
+            self.notify(f"unknown command: {plain(name)}", severity="error")
         self.refresh_status()
 
     # -- connect / model menus ---------------------------------------------
@@ -279,7 +284,7 @@ class PebbleApp(App[None]):
             raise  # app is quitting: the DOM may already be gone — nothing to refocus
         if creds is not None:
             self.connections = save_connection(self.user_dir, **creds)
-            self.notify(f"connected: {self.connections[-1]['name']}")
+            self.notify(f"connected: {plain(self.connections[-1]['name'])}")
         self.query_one("#prompt", PromptInput).focus()
 
     async def _models_flow(self) -> None:
@@ -295,7 +300,7 @@ class PebbleApp(App[None]):
             self.model_levels = None
             self.session.append("model", model=model, connection=conn["api_url"])
             save_last_model(self.user_dir, conn["api_url"], model)
-            self.notify(f"model → {model} ({conn['name']})")
+            self.notify(f"model → {plain(model)} ({plain(conn['name'])})")
             if PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
                 await self._reasoning_flow(model, conn)
             self.refresh_status()
@@ -320,7 +325,34 @@ class PebbleApp(App[None]):
             raise  # app is quitting: the DOM may already be gone — nothing to refocus
         if pick is not None:
             save_model_reasoning(self.user_dir, conn["api_url"], model, pick)
-            self.notify(f"thinking → {level_name(pick)} for {model}")
+            self.notify(f"thinking → {level_name(pick)} for {plain(model)}")
+
+    async def _thinking_flow(self) -> None:
+        """Worker: /thinking — the same menu the /models pick shows. Levels are
+        the model's /api/show metadata (cached from the pick, fetched when
+        unknown and the profile has an endpoint), else the generic
+        none/medium/high; Enter remembers the pick, Escape keeps the current."""
+        model, conn = self.model, self.model_conn
+        levels = self.model_levels
+        if not levels and PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
+            try:
+                levels = await asyncio.to_thread(fetch_reasoning_levels, conn, model)
+            except (OSError, ValueError):  # unreachable / bad JSON — the generic set
+                levels = None
+            if levels:
+                self.model_levels = levels  # a second /thinking skips the fetch
+        levels = levels or {"values": THINKING_LEVELS}
+        current = load_model_reasoning(self.user_dir, conn["api_url"], model)
+        try:
+            pick = await self.push_screen_wait(ReasoningModal(model, levels, current))
+        except asyncio.CancelledError:
+            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        if pick is not None:
+            save_model_reasoning(self.user_dir, conn["api_url"], model, pick)
+            self.session.append("thinking", level=pick)
+            self.notify(f"thinking → {level_name(pick)} for {plain(model)}")
+            self.apply_thinking_level()
+        self.query_one("#prompt", PromptInput).focus()
 
     # -- chat loop ---------------------------------------------------------
 
@@ -339,6 +371,49 @@ class PebbleApp(App[None]):
         if agents.exists():
             text += "\n\n" + agents.read_text(encoding="utf-8")
         return {"role": "system", "content": text}
+
+    def _context_rows(self) -> list[str]:
+        """The /context menu's rows: what the next request sends, by category —
+        measured at execution time, because nothing is cached between turns."""
+        agents = Path.cwd() / "AGENTS.md"
+        agents_text = agents.read_text(encoding="utf-8") if agents.exists() else ""
+        messages = self.session.build_context() if self.session else []
+        roles = [m["role"] for m in messages]
+        counts = [
+            f"{roles.count(r)} {r}" for r in ("user", "assistant", "tool") if roles.count(r)
+        ]
+        session_chars = sum(
+            len(m.get("content") or "")
+            + sum(len(c["function"]["arguments"] or "") for c in m.get("tool_calls") or [])
+            for m in messages
+        )
+        cats: list[tuple[str, str, int]] = [
+            ("system prompt", "the base instructions", len(SYSTEM_PROMPT)),
+            (
+                "AGENTS.md",
+                f"loaded · {len(agents_text.splitlines())} lines · re-read each turn"
+                if agents_text
+                else "not found in the working directory",
+                len(agents_text),
+            ),
+            (
+                "session",
+                " · ".join([f"{len(roles)} message{'s' if len(roles) != 1 else ''}"] + counts),
+                session_chars,
+            ),
+            ("tools", " · ".join(t["name"] for t in TOOLS), len(json.dumps(TOOLS))),
+        ]
+        total = sum(chars for _, _, chars in cats)
+        rows: list[str] = []
+        for name, note, chars in cats:
+            rows.append(f"[b]{name}[/]  [dim]{note}[/]")
+            if chars:
+                blocks = round(chars / total * 24) if total else 0
+                rows.append(
+                    f"[#9ecbff]{'█' * blocks}[/]  [dim]{chars:,} chars · ~{chars // 4:,} tok[/]"
+                )
+        rows.append(f"[b]total[/]  [dim]{total:,} chars · ~{total // 4:,} tok[/]")
+        return rows
 
     async def _respond(self) -> None:
         """Worker: the agent loop — assemble the context (system prompt +
@@ -411,7 +486,7 @@ class PebbleApp(App[None]):
                     )
                 reply, reply_text = None, ""
         except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
-            await self.say(Static(f"✗ {escape(str(err))}", classes="error"))
+            await self.say(Static(f"✗ {plain(str(err))}", classes="error"))
         finally:
             if reply_text:  # keep the turn (partial on abort) for the next request
                 self.session.append("assistant", content=reply_text)
@@ -470,28 +545,6 @@ class PebbleApp(App[None]):
     def thinking_display(self) -> str:
         effort = self.current_effort()
         return "—" if effort is None else level_name(effort)
-
-    def action_cycle_thinking(self) -> None:
-        """Shift+Tab: cycle the model's real levels (from its /api/show metadata),
-        or the generic none/medium/high when none are known — the pick is
-        remembered per model, like the /models menu."""
-        if self.model is None or self.model_conn is None:
-            self.notify("no model — run /models first", severity="error")
-            return
-        levels = self.model_levels or {}
-        values = levels.get("values") or THINKING_LEVELS
-        current = self.current_effort()
-        if current in values:
-            index = (values.index(current) + 1) % len(values)
-        elif levels.get("default") in values:
-            index = values.index(levels["default"])
-        else:
-            index = 0
-        pick = values[index]
-        save_model_reasoning(self.user_dir, self.model_conn["api_url"], self.model, pick)
-        self.session.append("thinking", level=pick)
-        self.notify(f"thinking: {level_name(pick)}")
-        self.apply_thinking_level()
 
     def effort_class(self, effort: object) -> int:
         """The editor border's three colors: off-ish, medium, everything hotter."""

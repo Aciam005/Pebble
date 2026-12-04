@@ -10,7 +10,9 @@ Tool calls (`read` / `write` / `edit` / `bash`) execute for real and feed their 
 into the stream; sessions are append-only JSONL trees in `user/sessions/`, resumed on
 launch. QoL pass: the command palette completes with ↑/↓ + Tab, `/cd` moves the working
 directory (the session moves with it), the last model pick returns on start-up and `/new`,
-and the `/models` list filters as you type. Prices land later.
+and the `/models` list filters as you type. Second pass: `/thinking` opens the levels menu
+(the Shift+Tab cycle is gone), `/context` shows what the model sees by category, and the
+banner shed its mock-era "loaded" line. Prices land later.
 
 
 ## Commands
@@ -25,13 +27,13 @@ uv run pytest    # run the tests
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / thinking-level workers, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume) |
-| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume) |
+| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd` |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level) |
 | `src/pebble/__init__.py` | Package marker only |
 | `pyproject.toml` | uv project, `pebble` entry point, dev deps |
@@ -42,12 +44,14 @@ uv run pytest    # run the tests
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
   behaviour (reply and reasoning reconstruct exactly, usage reaches the footer, escape aborts,
   tool calls execute and feed back, validation failures reach the model without executing,
-  sessions resume across restarts) and on the QoL pass (palette arrows + Tab completion,
+  sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
   `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
-  returns on a fresh boot and `/new`, the `/models` search filters as you type). They never
-  touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`, the
-  models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
-  coercion/validation/execution and the session tree are unit-tested directly against tmp folders.
+  returns on a fresh boot and `/new`, the `/models` search filters as you type, the
+  `/thinking` menu with its generic fallback, Shift+Tab staying dead, the `/context` rows).
+  They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
+  the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
+  coercion/validation/execution, the session tree, and the markup escape (`plain()`'s
+  parser round-trip, the truncated-bracket `ToolCall` title) are unit-tested directly.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
 - `user/` — saved connections and per-model thinking-level picks plus the last picked model
   (`connections.json`, `model_prefs.json`, `last_model.json`; gitignored, created at startup),
@@ -60,11 +64,12 @@ uv run pytest    # run the tests
   exactly as the API sent them, never re-split — `Markdown.append` concatenates raw, so reshaping
   chunks is how words once glued together at seams ("reproduceit").
 - **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
-  Shift+Tab thinking level, Escape stop / close menus, Ctrl+Q quit — and while the command
+  Escape stop / close menus, Ctrl+Q quit — and while the command
   palette is open, ↑/↓ move its suggestion and Tab completes it.
 - **Binding actions are `action_*` methods**: a binding dispatches to the method named
   `action_<name>` — a plain method of the same name silently never runs. Shift+Tab was dead
-  in the mock era this way; `test_shift_tab_cycles_the_models_levels_and_saves` pins it.
+  in the mock era this way (the binding is since gone); the palette's ↑/↓/Tab bindings on
+  `PromptInput` are the live example, pinned by `test_palette_arrows_and_tab_complete`.
 - **Type queries inside a `Collapsible` match the title first**: `CollapsibleTitle` is itself
   a `Static` subclass and first in the DOM, so `query_one(Static)` returned it — reasoning
   streamed into the title and was wiped on collapse, leaving every block's body empty. Hold a
@@ -77,11 +82,18 @@ uv run pytest    # run the tests
   headless test passed. Use an explicit dismissal flag; `test_gather_survives_the_mount_race`
   is the regression test.
 - **`push_screen_wait` only works inside a worker** — `wait_for_dismiss` raises `NoActiveWorker`
-  otherwise. That is why the `/connect` and `/models` flows (and the thinking-level menu pushed
-  from the `/models` worker) run as workers.
+  otherwise. That is why the `/connect`, `/models`, and `/thinking` flows run as workers.
 - **The thinking-level menu is best-effort**: a failed, empty, or `values: [false]` `/api/show`
   must never block or undo a model pick — the model stays selected, no menu.
   `test_model_without_thinking_metadata_skips_the_menu` pins this.
+- **`/thinking` is the levels menu**: the same `ReasoningModal` the `/models` pick shows —
+  levels from the cached `/api/show` metadata, fetched when unknown (show profiles only),
+  else the generic none/medium/high. A pick is remembered per model and recorded as a
+  `thinking` entry; Escape keeps the current level.
+- **Shift+Tab is deliberately dead**: Textual's `Screen` binds it to `focus_previous`, so
+  deleting the old cycle binding alone would hand the key to that default and pull focus
+  off the editor into the transcript. The no-op binding on `PromptInput` exists to swallow
+  it — `test_shift_tab_is_a_noop_after_a_model_pick` pins key and focus.
 - **Profiles are data**: a new provider (Opencode GO, …) is a new `PROFILES` entry whose flags
   drive the UI — the `url` prefills the connect form, `show` gates the thinking menu. No
   per-provider classes or branches, and connections saved before profiles must keep working
@@ -110,7 +122,8 @@ uv run pytest    # run the tests
   is always followed by its `tool_result`, even when validation or execution failed.
 - **The context is assembled per request**: system prompt + `AGENTS.md` (re-read from disk
   every turn — the model may edit it mid-session) + the session path + tool schemas. Nothing
-  is cached between turns.
+  is cached between turns. `/context` displays this exact assembly by category, measured
+  when it runs — read-only, no worker, Escape closes.
 - shortcut: no cap on tool-loop iterations — a runaway model loops until Escape; add a
   counter if it ever burns tokens in practice.
 - **Never name a widget/screen method after a Textual internal**: the compositor calls
@@ -118,6 +131,13 @@ uv run pytest    # run the tests
   `/models` open die with `visual=None`, and the crash pointed at the wrong place (the
   render pipeline, not the helper). `test_models_search_filters_as_you_type` guards the
   flow; the rule guards every future helper.
+- **Arbitrary text goes through `plain()` before any markup string**: Textual parses ANY
+  unescaped `[` as a tag start — rich's `escape()` only neutralizes complete `[tag]`
+  pairs, and a `[System.Environment]` cut in half by the `ToolCall` title's 57-char
+  limit once swallowed the title's `[dim]` and orphaned its `[/]` (`MarkupError` killed
+  the response worker mid-stream). `plain()` escapes every bracket;
+  `test_plain_escapes_every_bracket_for_textual_markup` pins the round-trip and
+  `test_toolcall_title_survives_a_truncated_bracket_pair` the crash itself.
 - **The palette owns ↑/↓/Tab while it is open**: they are priority bindings on
   `PromptInput`; the palette visible → move its highlight (wrapping) / complete the editor
   with the selected command (`load_text` fires `Changed`, so the palette re-renders around

@@ -8,10 +8,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Input, Label, OptionList
+from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .connections import PROFILES, fetch_models, level_name
+from .widgets import PromptInput
 
 GATHER_TIMEOUT = 15  # seconds per connection; a hang must become a visible error row
 
@@ -220,3 +221,23 @@ class ReasoningModal(ModalScreen[object | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ContextModal(ModalScreen[None]):
+    """/context: what the next request sends, by category — read-only."""
+
+    BINDINGS = [Binding("escape", "cancel", "Close")]
+
+    def __init__(self, rows: list[str]) -> None:
+        super().__init__()
+        self.rows = rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="menu"):
+            yield Label("Context — what the next request sends")
+            for row in self.rows:
+                yield Static(row)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+        self.app.query_one("#prompt", PromptInput).focus()
