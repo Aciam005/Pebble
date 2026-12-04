@@ -132,13 +132,38 @@ class PebbleApp(App[None]):
         # the footer resumes from the file: usage lines carry the totals
         self.tokens_in, self.tokens_out, self.tok_s = self.session.usage_totals()
         self.ctx_tokens = self.session.last_prompt_tokens()
-        self._restore_model()
         self.query_one("#palette", OptionList).display = False
-        await self._replay()
-        if len(self.session.entries) > 1:  # more than the metadata line = resumed
-            self.notify(f"resumed {self.session.name}")
-        self.apply_thinking_level()
+        await self._resume_session(self.session)
         self.query_one("#prompt").focus()
+
+    def _require_model(self) -> bool:
+        """The guard every prompt-answering branch shares: a model pick is
+        required before anything can be sent. False = already notified."""
+        if self.model and self.model_conn:
+            return True
+        self.notify("no model — run /models first", severity="error")
+        return False
+
+    async def _reset_transcript(self) -> None:
+        """An empty transcript: every widget out, the banner back — the shared
+        start of /new and a session switch."""
+        transcript = self.query_one("#transcript", VerticalScroll)
+        for child in list(transcript.children):
+            await child.remove()
+        await self.say(Banner())
+
+    async def _resume_session(self, session: Session) -> None:
+        """Show a session as current: the footer restores from its file, the
+        model pick comes back, the root-to-leaf path replays — the shared
+        tail of on_mount and a session switch."""
+        self.session = session
+        self.tokens_in, self.tokens_out, self.tok_s = session.usage_totals()
+        self.ctx_tokens = session.last_prompt_tokens()
+        self._restore_model()
+        await self._replay()
+        if len(session.entries) > 1:  # more than the metadata line = resumed
+            self.notify(f"resumed {session.name}")
+        self.apply_thinking_level()  # ends in refresh_status — the footer follows
 
     def _restore_model(self) -> None:
         """The model back after a restart: the resumed session's pick, else
@@ -202,8 +227,7 @@ class PebbleApp(App[None]):
         if text.startswith("/"):
             await self.run_command(text)
             return
-        if not (self.model and self.model_conn):
-            self.notify("no model — run /models first", severity="error")
+        if not self._require_model():
             return
         await self.say(UserMessage(text))
         names = list(dict.fromkeys(SKILL_TOKEN.findall(text)))
@@ -264,8 +288,7 @@ class PebbleApp(App[None]):
                 return
             self.run_worker(self._models_flow())
         elif name == "/thinking":
-            if not (self.model and self.model_conn):
-                self.notify("no model — run /models first", severity="error")
+            if not self._require_model():
                 return
             self.run_worker(self._thinking_flow())
         elif name == "/sessions":
@@ -276,10 +299,7 @@ class PebbleApp(App[None]):
                 return
             self.run_worker(self._sessions_flow())
         elif name == "/new":
-            transcript = self.query_one("#transcript", VerticalScroll)
-            for child in list(transcript.children):
-                await child.remove()
-            await self.say(Banner())
+            await self._reset_transcript()
             remembered = load_last_model(self.user_dir)
             if remembered is not None:
                 self._apply_pick(remembered)
@@ -308,8 +328,7 @@ class PebbleApp(App[None]):
             self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
             self.notify(f"cwd → {plain(str(path))}")
         elif name.startswith("/skill:"):
-            if not (self.model and self.model_conn):
-                self.notify("no model — run /models first", severity="error")
+            if not self._require_model():
                 return
             await self._run_skill_command(text)
         elif name == "/help":
@@ -460,18 +479,8 @@ class PebbleApp(App[None]):
                 self.notify(f"folder is gone: {plain(str(folder))}", severity="error")
                 return
             os.chdir(folder)
-        transcript = self.query_one("#transcript", VerticalScroll)
-        for child in list(transcript.children):
-            await child.remove()
-        await self.say(Banner())
-        self.session = session
-        self.tokens_in, self.tokens_out, self.tok_s = session.usage_totals()
-        self.ctx_tokens = session.last_prompt_tokens()
-        self._restore_model()
-        await self._replay()
-        if len(session.entries) > 1:
-            self.notify(f"resumed {session.name}")
-        self.apply_thinking_level()  # ends in refresh_status — the footer follows
+        await self._reset_transcript()
+        await self._resume_session(session)
 
     # -- chat loop ---------------------------------------------------------
 
