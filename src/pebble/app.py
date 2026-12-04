@@ -4,8 +4,8 @@ Real chat: /connect and /models manage OpenAI-compatible connections, and
 prompts stream replies from POST {base}/chat/completions — reasoning live in
 a thinking block, the answer in markdown, token usage in the footer. Tool
 calls (read / write / edit / bash) execute for real and their results feed
-back into the stream; sessions are append-only JSONL trees in user/sessions,
-resumed on launch. Skills — folders in user/skills — become /skill:<name>
+back into the stream; sessions are append-only JSONL trees in ~/.pebble/sessions,
+resumed on launch. Skills — folders in ~/.pebble/skills — become /skill:<name>
 commands; a prompt naming one appends its SKILL.md to the conversation.
 """
 
@@ -94,10 +94,10 @@ class PebbleApp(App[None]):
         self.model: str | None = None  # None until a /models pick
         self.model_conn: dict | None = None  # connection the pick came from
         self.model_levels: dict | None = None  # its /api/show thinking metadata
-        self.user_dir = user_dir or Path.cwd() / "user"
+        self.user_dir = user_dir or Path.home() / ".pebble"
         self.connections: list[dict] = []
-        self._spinner_texts: list[str] = []  # loaded in on_mount (seeds user/spinner_texts.json)
-        self.skills: list[dict] = []  # user/skills folders, loaded in on_mount — startup only
+        self._spinner_texts: list[str] = []  # loaded in on_mount (seeds ~/.pebble/spinner_texts.json)
+        self.skills: list[dict] = []  # ~/.pebble/skills folders, loaded in on_mount — startup only
         self._commands = dict(COMMANDS)  # static + /skill:<name>, merged in on_mount
         self.session: Session | None = None  # created in on_mount (resume or fresh)
         self.tokens_in = 0  # session totals since /new

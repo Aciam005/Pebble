@@ -1,31 +1,35 @@
 # AGENTS.md
 
 Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
-Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections in `user/`
-as provider profiles — generic, or Ollama with its cloud URL prefilled — and prompts stream
+Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections in `~/.pebble`
+(a global home, shared by every folder) as provider profiles — generic, or Ollama with its cloud URL prefilled — and prompts stream
 replies from `POST {base}/chat/completions` (reasoning live in a thinking block, the answer
 appended verbatim, session token usage in the footer). The thinking level sent is the model's
-remembered pick from `user/model_prefs.json`, else the connection's `reasoning_effort`.
+remembered pick from `~/.pebble/model_prefs.json`, else the connection's `reasoning_effort`.
 Tool calls (`read` / `write` / `edit` / `bash`) execute for real and feed their results back
-into the stream; sessions are append-only JSONL trees in `user/sessions/`, resumed on
+into the stream; sessions are append-only JSONL trees in `~/.pebble/sessions/`, resumed on
 launch. QoL pass: the command palette completes with ↑/↓ + Tab, `/cd` moves the working
 directory (the session moves with it), the last model pick returns on start-up and `/new`,
 and the `/models` list filters as you type. Second pass: `/thinking` opens the levels menu
 (the Shift+Tab cycle is gone), `/context` shows what the model sees by category, and the
 banner shed its mock-era "loaded" line. Third pass: the transcript's loading-dots spinner
-is gone — a spinning-diamond working bar (a random phrase from `user/spinner_texts.json`)
+is gone — a spinning-diamond working bar (a random phrase from `~/.pebble/spinner_texts.json`)
 runs above the editor while the model works, the footer's token and speed counters resume
 with the session file, and drag-selecting text copies it on release (toast top-right).
 Session pass: `/sessions` opens a picker of every session, grouped by working folder
 (the current one leads and is marked) — type filters by name, a pick in another folder
 moves the cwd there without relocating the current session — and the footer gained a
 context gauge: the last request's prompt tokens against a 500k peg, blue/amber/red by
-load. Prices land later. Skills pass: Anthropic-style folders in `user/skills/` (a
+load. Prices land later. Skills pass: Anthropic-style folders in `~/.pebble/skills/` (a
 `SKILL.md` with frontmatter, optional `scripts/` `references/` `assets/`) load at
 startup — each becomes `/skill:<folder>` in the palette, the system prompt lists only
 title/description/path so the model can load one itself by reading the file, and a
 prompt naming `/skill:<name>` (mid-text, command-with-args, or bare) appends the
-user's text plus the skill's content to the conversation and answers.
+user's text plus the skill's content to the conversation and answers. Home pass: state
+moved into one global home, `~/.pebble` (like `~/.claude` — connections, skills, sessions
+follow you into every folder), and `pb` joins `pebble` as an entry point —
+`uv tool install --editable .` puts the TUI on PATH, so `pb` in any folder launches there
+and resumes that folder's newest session.
 
 
 ## Commands
@@ -34,6 +38,7 @@ user's text plus the skill's content to the conversation and answers.
 uv sync          # install (creates .venv, uv.lock is committed)
 uv run pebble    # run the TUI
 uv run pytest    # run the tests
+uv tool install --editable .  # optional: pb on PATH, runs this checkout live — again with --force only when deps or entry points change
 ```
 
 ## End product (the TUI)
@@ -42,15 +47,15 @@ uv run pytest    # run the tests
 |---|---|
 | `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
-| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`, `user/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
+| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json`, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
-| `src/pebble/skills.py` | Skills: `load_skills` scans `user/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
+| `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
 | `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
 | `src/pebble/__init__.py` | Package marker only |
-| `pyproject.toml` | uv project, `pebble` entry point, dev deps |
+| `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps |
 | `README.md` | User-facing run instructions + key table |
 
 ## Tests and generated files (not part of the TUI)
@@ -81,17 +86,18 @@ uv run pytest    # run the tests
   coercion/validation/execution, the session tree (including `usage_totals`,
   `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), `load_skills`' frontmatter
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
-  thresholds, and the markup
+  thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
   unit-tested directly.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
-- `user/` — saved connections, per-model thinking-level picks, the last picked model, and
-  the working bar's phrases (`connections.json`, `model_prefs.json`, `last_model.json`,
-  `spinner_texts.json`; gitignored, created at startup),
+- `~/.pebble/` — the global home (created at startup, one install serves every folder; the
+  old cwd-relative `user/` is gone): saved connections, per-model thinking-level picks,
+  the last picked model, and the working bar's phrases (`connections.json`,
+  `model_prefs.json`, `last_model.json`, `spinner_texts.json`),
   `skills/` — one folder per skill (a `SKILL.md` plus optional scripts/references/assets;
   the folder is created at startup, skills load from it then),
   and `sessions/` — one append-only JSONL file per session, organized by working directory.
-  Tests point it at a tmp folder, so they never touch the network or the real session files.
+  Tests pass a tmp folder as `user_dir`, so they never touch the network or the real home.
 
 ## Invariants — read before changing anything
 
@@ -161,7 +167,13 @@ uv run pytest    # run the tests
   tool schemas. Nothing
   is cached between turns. `/context` displays this exact assembly by category, measured
   when it runs — read-only, no worker, Escape closes.
-- **Skills are data on disk; the record carries them**: `user/skills/<folder>/SKILL.md`
+- **The home is global, the work is the cwd**: all state (connections, prefs, skills,
+  sessions) lives under one `~/.pebble` home — the default `user_dir`, a constructor
+  argument so tests pass a tmp folder — while `AGENTS.md`, tool paths, and the
+  session-cwd keys read the launch folder at use time. The split is what makes one `pb`
+  install serve every project: launched anywhere, Pebble resumes that folder's newest
+  session, and `/sessions` still lists every folder's history.
+- **Skills are data on disk; the record carries them**: `~/.pebble/skills/<folder>/SKILL.md`
   (Anthropic's format) loads once at startup (shortcut: no hot reload — restart picks up
   new skills); a folder without a `SKILL.md`, a name with spaces, or a corrupt file is
   skipped, never a boot crash. The system prompt shows only title/description/path — the
@@ -195,7 +207,7 @@ uv run pytest    # run the tests
   into the new cwd's session folder, a record-only `cd` entry notes it, and everything that
   reads `Path.cwd()` at use time (tool paths, `AGENTS.md`, new sessions) simply follows.
   Bare `/cd` or a missing directory is a usage error, never a move.
-- **The last model pick outlives the process**: saved to `user/last_model.json` on every
+- **The last model pick outlives the process**: saved to `~/.pebble/last_model.json` on every
   `/models` pick; startup restores the resumed session's pick first, else the last-used one
   (only while its connection still exists); `/new` re-applies the remembered couple. The
   thinking half needs no extra storage — it is the per-model pref `current_effort()` reads.
@@ -204,7 +216,7 @@ uv run pytest    # run the tests
   picks the highlighted row. The filter survives the gather: the worker's final row lands
   in `_refresh_options` — so a filter typed mid-gather re-applies when models arrive.
 - **The working bar is one persistent widget, owned by the current response**:
-  `start_response` picks a random phrase from `user/spinner_texts.json` (seeded with
+  `start_response` picks a random phrase from `~/.pebble/spinner_texts.json` (seeded with
   defaults on first launch; a missing, corrupt, or emptied file falls back to them, never
   a boot crash — loaded once in `on_mount`) and shows `#working`; each stream leg that
   ends in tool calls re-picks it — a fresh text every agent turn

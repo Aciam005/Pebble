@@ -1,6 +1,6 @@
 """Sessions: one append-only JSONL file per session — a tree of entries.
 
-Storage lives under user/sessions/--<mangled cwd>--/, one folder per working
+Storage lives under ~/.pebble/sessions/--<mangled cwd>--/, one folder per working
 directory, one file per session (deleting a session = deleting the file).
 Every line is one entry: {"type", "id", "parentId", "ts", …}. The file is
 the full record; buildContext() walks the current leaf back to the root and

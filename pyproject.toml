@@ -10,6 +10,7 @@ dependencies = [
 
 [project.scripts]
 pebble = "pebble.app:main"
+pb = "pebble.app:main"
 
 [build-system]
 requires = ["hatchling"]
