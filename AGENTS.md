@@ -88,7 +88,18 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
-  unit-tested directly.
+  unit-tested directly. The SSE layer is unit-tested against a faked `urlopen` (no
+  monkeypatched `stream_chat`): `stream_chat` itself — both reasoning spellings,
+  usage/`[DONE]`/keepalive lines, tool-call fragments accumulated per index with
+  arguments concatenated verbatim, the stop event, the request URL/headers/payload
+  (Authorization only with a key, `tools`/`reasoning_effort` only when sent) — plus
+  `reasoning_effort`'s remembered-pick mapping and the connections storage
+  (`save_connection` dedupe, `load_spinner_texts` surviving every broken file,
+  `fetch_models`/`fetch_reasoning_levels` reading only real metadata, the model-pref
+  and last-model round trips). The escape-abort test holds the stream open on an
+  event instead of racing a timed fake stream — `pilot.press`/`pause` wait for CPU
+  idle, which a 20ms-cadence stream can starve until it ends.
+- `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
 - `~/.pebble/` — the global home (created at startup, one install serves every folder; the
   old cwd-relative `user/` is gone): saved connections, per-model thinking-level picks,
