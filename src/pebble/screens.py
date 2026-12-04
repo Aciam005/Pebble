@@ -8,10 +8,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Input, Label, OptionList
+from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .connections import PROFILES, fetch_models, level_name
+from .widgets import PromptInput
 
 GATHER_TIMEOUT = 15  # seconds per connection; a hang must become a visible error row
 
@@ -68,35 +69,88 @@ class ConnectModal(ModalScreen[dict | None]):
 
 
 class ModelsModal(ModalScreen[tuple | None]):
-    """/models: gathers models from every connection; Enter picks, Escape closes."""
+    """/models: gathers models from every connection; typing filters, arrows
+    move, Enter picks, Escape closes."""
 
-    BINDINGS = [Binding("escape", "cancel", "Close")]
+    BINDINGS = [
+        Binding("escape", "cancel", "Close"),
+        # the search Input is focused, so these only reach the screen unbound
+        Binding("up", "cursor_up", show=False),
+        Binding("down", "cursor_down", show=False),
+    ]
 
     def __init__(self, connections: list[dict]) -> None:
         super().__init__()
         self.connections = connections
-        self.rows: list[tuple[str, dict]] = []  # (model id, its connection), aligned with the options
+        self.rows: list[tuple[str, dict]] = []  # (model id, its connection), gathered
+        self.shown: list[tuple[str, dict]] = []  # the rows the current filter leaves
         self._dismissed = False  # the gather worker's stop signal
+        self._gathering = True
+        self._errors: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="menu"):
+            yield Label("Models — from all connections")
+            yield Input(placeholder="type to filter", id="search")
+            yield OptionList("gathering…", id="models")
+
+    def on_mount(self) -> None:
+        self.query_one("#search", Input).focus()  # typing filters — no click needed
+        self.gather_worker = self.run_worker(self._gather, exclusive=True)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._refresh_options()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._pick()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if self.rows:  # ignore the placeholder rows
+        # mouse clicks still work: the option list maps 1:1 onto self.shown
+        if event.option_index < len(self.shown):
             self._dismissed = True
-            self.dismiss(self.rows[event.option_index])
+            self.dismiss(self.shown[event.option_index])
 
     def action_cancel(self) -> None:
         self._dismissed = True
         self.dismiss(None)
 
-    def compose(self) -> ComposeResult:
-        with Vertical(id="menu"):
-            yield Label("Models — from all connections")
-            yield OptionList("gathering…", id="models")
+    def action_cursor_up(self) -> None:
+        self.query_one("#models", OptionList).action_cursor_up()
 
-    def on_mount(self) -> None:
-        self.gather_worker = self.run_worker(self._gather, exclusive=True)
+    def action_cursor_down(self) -> None:
+        self.query_one("#models", OptionList).action_cursor_down()
+
+    def _pick(self) -> None:
+        """Enter: pick the highlighted row of the filtered list."""
+        if not self.shown:
+            return  # a placeholder row — nothing to pick
+        highlighted = self.query_one("#models", OptionList).highlighted
+        index = highlighted if highlighted is not None else 0
+        self._dismissed = True
+        self.dismiss(self.shown[index])
+
+    def _refresh_options(self) -> None:
+        """Rebuild the option list around the filter — the gather worker's
+        final row lands here too, so a filter typed mid-gather re-applies.
+        (Named to not shadow Widget._render, which the compositor calls.)"""
+        needle = self.query_one("#search", Input).value.strip().lower()
+        self.shown = [(m, c) for m, c in self.rows if needle in m.lower()]
+        options: list[str | Option] = [f"{m}  ·  {c['name']}" for m, c in self.shown]
+        if not needle:
+            # errors are diagnostics of gathering, not models — only unfiltered
+            options += [Option(err, disabled=True) for err in self._errors]
+        if not options:
+            placeholder = (
+                "gathering…" if self._gathering
+                else "(no match)" if self.rows
+                else "(no models)"
+            )
+            options = [Option(placeholder, disabled=True)]
+        option_list = self.query_one("#models", OptionList)
+        option_list.clear_options().add_options(options)
+        option_list.highlighted = 0  # clear_options() resets it; Enter needs a row
 
     async def _gather(self) -> None:
-        errors: list[str] = []
         try:
             for conn in self.connections:
                 if self._dismissed:  # not is_mounted — that flag lags the mount and loses races
@@ -106,28 +160,23 @@ class ModelsModal(ModalScreen[tuple | None]):
                         asyncio.to_thread(fetch_models, conn), timeout=GATHER_TIMEOUT
                     )
                 except TimeoutError:
-                    errors.append(f"✗ {conn['name']}: timed out after {GATHER_TIMEOUT}s")
+                    self._errors.append(f"✗ {conn['name']}: timed out after {GATHER_TIMEOUT}s")
                     continue
                 except (OSError, ValueError, KeyError) as err:  # unreachable / bad JSON / odd shape
-                    errors.append(f"✗ {conn['name']}: {err}")
+                    self._errors.append(f"✗ {conn['name']}: {err}")
                     continue
                 self.rows += [(m, conn) for m in models]
             if self._dismissed:
                 return
             # errors become disabled rows — a toast would vanish in seconds and leave
             # "(no models)" with no hint why
-            options: list[str | Option] = [f"{m}  ·  {conn['name']}" for m, conn in self.rows]
-            options += [Option(err, disabled=True) for err in errors]
-            if not options:
-                options = [Option("(no models)", disabled=True)]
-            option_list = self.query_one(OptionList)
-            option_list.clear_options().add_options(options)
-            option_list.highlighted = 0  # clear_options() resets it; Enter needs a highlighted row
+            self._gathering = False
+            self._refresh_options()
         except Exception as err:  # never die silently — surface the reason in the menu
             if not self._dismissed and self.is_mounted:
-                self.query_one(OptionList).add_options(
-                    [Option(f"✗ gather failed: {err}", disabled=True)]
-                )
+                self._errors.append(f"✗ gather failed: {err}")
+                self._gathering = False
+                self._refresh_options()
 
 
 def _level_option(value: object, default: object, current: object) -> str:
@@ -172,3 +221,23 @@ class ReasoningModal(ModalScreen[object | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ContextModal(ModalScreen[None]):
+    """/context: what the next request sends, by category — read-only."""
+
+    BINDINGS = [Binding("escape", "cancel", "Close")]
+
+    def __init__(self, rows: list[str]) -> None:
+        super().__init__()
+        self.rows = rows
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="menu"):
+            yield Label("Context — what the next request sends")
+            for row in self.rows:
+                yield Static(row)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+        self.app.query_one("#prompt", PromptInput).focus()

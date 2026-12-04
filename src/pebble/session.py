@@ -7,14 +7,16 @@ the full record; buildContext() walks the current leaf back to the root and
 that path — not the file — is what the model sees.
 
 Entry types recorded now: session (metadata), user, assistant, tool_call,
-tool_result, model / thinking (switches, record-only), usage. Reserved for
-later phases: label, compaction, extension.
+tool_result, model / thinking (switches, record-only), usage, cd (a /cd
+relocation, record-only). Reserved for later phases: label, compaction,
+extension.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,10 +75,31 @@ class Session:
         """The root-to-leaf path as OpenAI messages — the model's context."""
         return session_context(self.entries, self.leaf)
 
+    def move(self, user_dir: Path, cwd: Path) -> None:
+        """Relocate the file to another working directory's folder — a session
+        follows the user across a /cd, so resume finds it there."""
+        folder = sessions_dir(user_dir, cwd)
+        new_path = folder / self.path.name
+        if new_path == self.path:
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.path), str(new_path))
+        self.path = new_path
+
     def last_model(self) -> dict | None:
         """The most recent model pick recorded in this session, for resume."""
         picks = [e for e in self.entries if e["type"] == "model"]
         return picks[-1] if picks else None
+
+    def usage_totals(self) -> tuple[int, int, float | None]:
+        """Token totals and the last response's speed, for the footer on
+        resume. shortcut: sums the whole file — fine while the tree has no
+        branching UI."""
+        usage = [e for e in self.entries if e["type"] == "usage"]
+        tokens_in = sum(e.get("promptTokens") or 0 for e in usage)
+        tokens_out = sum(e.get("completionTokens") or 0 for e in usage)
+        speeds = [e["tokPerSec"] for e in usage if e.get("tokPerSec")]
+        return tokens_in, tokens_out, speeds[-1] if speeds else None
 
 
 def load_latest(user_dir: Path, cwd: Path) -> Session | None:

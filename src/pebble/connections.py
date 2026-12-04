@@ -18,6 +18,15 @@ from urllib.parse import urlsplit
 
 REASONING_EFFORT = "high"  # default saved per connection; chat requests will send it
 
+SPINNER_TEXTS = (  # seeded into user/spinner_texts.json — edit the file to customize the bar
+    "Cogitating...",
+    "Hitting Keyboards...",
+    "Slamming head against wall...",
+    "Reticulating splines...",
+    "Bribing the tokens...",
+    "Reading the manual...",
+)
+
 PROFILES = {
     "custom": {"label": "Custom (OpenAI-Compatible)"},
     "ollama": {
@@ -59,6 +68,29 @@ def save_connection(
     conns.append(conn)
     connections_path(user_dir).write_text(json.dumps(conns, indent=2), encoding="utf-8")
     return conns
+
+
+def spinner_texts_path(user_dir: Path) -> Path:
+    return user_dir / "spinner_texts.json"
+
+
+def load_spinner_texts(user_dir: Path) -> list[str]:
+    """The working bar's phrases: user/spinner_texts.json, seeded with the
+    defaults on first launch. A missing, corrupt, or emptied file never
+    blocks a boot — the defaults serve."""
+    path = spinner_texts_path(user_dir)
+    if not path.exists():
+        path.write_text(json.dumps(SPINNER_TEXTS, indent=2), encoding="utf-8")
+        return list(SPINNER_TEXTS)
+    try:
+        texts = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return list(SPINNER_TEXTS)  # shortcut: a corrupt file is left alone, defaults serve
+    if isinstance(texts, list):
+        strings = [t for t in texts if isinstance(t, str)]
+        if strings:
+            return strings
+    return list(SPINNER_TEXTS)
 
 
 def fetch_models(conn: dict) -> list[str]:
@@ -121,3 +153,23 @@ def save_model_reasoning(user_dir: Path, api_url: str, model: str, level: object
     prefs = load_model_prefs(user_dir)
     prefs[f"{api_url}|{model}"] = level
     model_prefs_path(user_dir).write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+
+
+def last_model_path(user_dir: Path) -> Path:
+    return user_dir / "last_model.json"
+
+
+def load_last_model(user_dir: Path) -> dict | None:
+    """The last picked {connection, model} — the thinking half of the couple is
+    the per-model pref in model_prefs.json, which the pick carries with it."""
+    path = last_model_path(user_dir)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_last_model(user_dir: Path, api_url: str, model: str) -> None:
+    """Remember the pick across restarts: reapplied at startup and on /new."""
+    last_model_path(user_dir).write_text(
+        json.dumps({"connection": api_url, "model": model}), encoding="utf-8"
+    )

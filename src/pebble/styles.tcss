@@ -21,9 +21,22 @@ Markdown {
     margin: 1 0;
 }
 
-.spinner {
+/* Working bar: the spinning diamond + phrase above the editor, shown while
+   the model works (start_response shows it, the worker's finally hides it). */
+#working {
     height: 1;
-    margin: 1 0;
+    margin: 0 1;
+    display: none;
+}
+#working .diamond {
+    width: 1;  /* children need explicit widths: Textual's default fills the
+                  container and pushes the label off-screen */
+    color: #9ecbff;
+    text-style: bold;
+}
+#working .dim-italic {
+    width: auto;
+    margin-left: 1;
 }
 
 .dim-italic {
@@ -97,10 +110,27 @@ ModalScreen {
     border: tall #ff6b4a;
 }
 
-/* Status footer. */
+/* Status footer: stats left, the working directory pinned to the right. */
 #status {
     height: 1;
     background: #151a21;
     color: #8b93a1;
+}
+#status .stats {
+    width: 1fr;
     padding: 0 1;
+}
+#status .cwd {
+    width: auto;
+    padding: 0 1;
+    color: #6b7280;
+}
+
+/* Toasts: Textual's rack docks bottom by default, covering the editor —
+   Pebble's notifications (select-to-copy included) land top-right instead. */
+ToastRack {
+    dock: top;
+    align: right top;
+    margin-top: 1;
+    margin-bottom: 0;
 }

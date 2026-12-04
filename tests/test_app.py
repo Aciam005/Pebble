@@ -1,16 +1,25 @@
 """Smoke tests driven through Textual's Pilot: the conversation loop works end
 to end. Chat streams come from a fake stream_chat — no model, no network."""
 
+import itertools
 import json
+import shutil
+import threading
 import time
+from pathlib import Path
 
-from pebble.app import PebbleApp
-from pebble.connections import save_connection
-from pebble.screens import ModelsModal, ProviderModal, ReasoningModal
-from pebble.session import Session, session_context
+from pebble.app import COMMANDS, PebbleApp
+from pebble.connections import SPINNER_TEXTS, save_connection
+from pebble.screens import ContextModal, ModelsModal, ProviderModal, ReasoningModal
+from pebble.session import Session, session_context, sessions_dir
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
-from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage
-from textual.widgets import Input, Markdown, OptionList, TextArea
+from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage, WorkingLine, plain
+from textual.content import Content
+from textual.events import TextSelected
+from textual.geometry import Offset
+from textual.selection import Selection
+from textual.widgets import Input, Markdown, OptionList, Static, TextArea
+from textual.widgets._toast import Toast  # private path — Textual doesn't export it
 
 
 def _connected_app(user_dir, model="gpt-oss:20b"):
@@ -113,6 +122,38 @@ async def test_escape_stops_the_stream(tmp_path, monkeypatch):
         await pilot.pause()
 
         assert len(app.query(".aborted")) == 1
+
+
+async def test_working_bar_shows_a_phrase_and_hides_when_done(tmp_path, monkeypatch):
+    release = threading.Event()
+
+    def blocked(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)  # hold the stream open: the bar must be visible
+        yield ("content", "done")
+
+    monkeypatch.setattr("pebble.app.stream_chat", blocked)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        bar = app.query_one("#working", WorkingLine)
+        assert bar.display is True  # shown while the model works
+        assert str(bar._label.content) in SPINNER_TEXTS  # a phrase from the list
+        # the phrase must RENDER beside the diamond, not just sit in storage —
+        # Textual's default width fills the container, which once pushed the
+        # label off-screen while every content assert stayed green
+        label, diamond = bar._label, bar._diamond
+        assert label.region.x > diamond.region.x
+        assert label.region.width == len(str(label.content))  # auto-sized, on-screen
+        bar.set_label("no [/] swallowing [b]this")  # the file is user-editable
+        assert str(bar._label.content) == plain("no [/] swallowing [b]this")
+
+        release.set()
+        await app.workers.wait_for_complete()
+        assert bar.display is False  # hidden once the reply lands
 
 
 async def test_prompt_without_a_model_is_rejected(tmp_path):
@@ -325,7 +366,7 @@ async def test_thinking_menu_escape_keeps_the_model_default(tmp_path, monkeypatc
         assert not (user_dir / "model_prefs.json").exists()
 
 
-async def test_shift_tab_cycles_the_models_levels_and_saves(tmp_path, monkeypatch):
+async def test_shift_tab_is_a_noop_after_a_model_pick(tmp_path, monkeypatch):
     monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
     monkeypatch.setattr(
         "pebble.app.fetch_reasoning_levels",
@@ -342,9 +383,12 @@ async def test_shift_tab_cycles_the_models_levels_and_saves(tmp_path, monkeypatc
         await pilot.press("escape")  # keep the model default; nothing remembered yet
         await app.workers.wait_for_complete()
 
-        await pilot.press("shift+tab")  # cycles the model's real levels: high → low
-        prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
-        assert prefs == {"https://ollama.com/v1|gpt-oss:20b": "low"}
+        editor = app.query_one("#prompt", TextArea)
+        await pilot.press("shift+tab")  # dead by design: Textual's default would steal focus
+        await pilot.pause()
+
+        assert app.focused is editor  # the editor keeps its keys
+        assert not (user_dir / "model_prefs.json").exists()  # and the level, untouched
 
 
 async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypatch):
@@ -362,6 +406,62 @@ async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypa
         assert app.model == "clef:27b"
         assert not isinstance(app.screen, ReasoningModal)
         assert not (user_dir / "model_prefs.json").exists()
+
+
+async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr(
+        "pebble.app.fetch_reasoning_levels",
+        lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # pick gpt-oss:20b → the thinking menu opens
+        await pilot.pause()
+        await pilot.press("escape")  # keep the model default
+        await app.workers.wait_for_complete()
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/thinking")
+        await pilot.press("enter")  # the menu again, from the cached levels
+        await pilot.pause()
+        assert isinstance(app.screen, ReasoningModal)
+        await pilot.press("escape")  # keep the current level — nothing saved
+        await app.workers.wait_for_complete()
+
+        assert not (user_dir / "model_prefs.json").exists()
+
+
+async def test_thinking_command_falls_back_to_generic_levels(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["clef:27b"])
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # metadata-less → no menu after the pick
+        await app.workers.wait_for_complete()
+        assert not isinstance(app.screen, ReasoningModal)
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/thinking")
+        await pilot.press("enter")  # the fetch finds nothing → generic none/medium/high
+        await pilot.pause()
+        assert isinstance(app.screen, ReasoningModal)
+        await pilot.press("enter")  # the highlighted generic level: none
+        await app.workers.wait_for_complete()
+
+        prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
+        assert prefs == {"https://ollama.com/v1|clef:27b": "none"}
+        last = app.session.entries[-1]
+        assert last["type"] == "thinking" and last["level"] == "none"  # recorded
+        assert "think-0" in editor.classes  # the border follows the pick
 
 
 async def test_connect_escape_closes_menu_without_saving(tmp_path):
@@ -460,12 +560,45 @@ def test_tool_entries_group_into_openai_messages():
     ]
 
 
+def test_usage_totals_sums_tokens_and_keeps_the_last_speed(tmp_path):
+    session = Session.create(tmp_path / "user", tmp_path)
+    session.append("usage", promptTokens=5, completionTokens=2, tokPerSec=10.0)
+    session.append("usage", promptTokens=1, completionTokens=1)  # no speed measured
+    session.append("usage", promptTokens=3, completionTokens=4, tokPerSec=12.5)
+    assert session.usage_totals() == (9, 7, 12.5)
+
+
+def test_toolcall_title_survives_a_truncated_bracket_pair():
+    """Regression: a '[System.Environment]' cut in half by the 57-char title
+    limit once swallowed the title's '[dim]' tag and orphaned its '[/]' — the
+    MarkupError killed the response worker mid-stream."""
+    args = (
+        '{"command":"powershell -NoProfile -Command \\"[System.Environment]::'
+        'OSVersion.VersionString\\""}'
+    )
+    call = ToolCall("bash", args, "Microsoft Windows NT 10.0.26300.0", 0.7)
+    title = call._title.label.plain
+    assert "[System.Envi" in title  # the truncated pair, rendered verbatim
+    assert title.endswith("(0.7s)")
+
+
+def test_plain_escapes_every_bracket_for_textual_markup():
+    # any arbitrary text — complete tags, an escaped pair, a lone closer, a
+    # trailing backslash — must render verbatim, never parse, never raise
+    hostile = "x[/]y [b]z \\[w] tail\\"
+    assert Content.from_markup(plain(hostile)).plain == hostile
+
+
 # -- the agent loop ----------------------------------------------------------
 
 
 async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
     target = tmp_path / "note.txt"
     calls = []
+    counter = itertools.count()
+    monkeypatch.setattr(  # deterministic phrases: pick 0 = submit, pick 1 = the turn
+        "pebble.app.random.choice", lambda seq: f"phrase-{next(counter)}"
+    )
 
     def fake(conn, model, messages, effort=None, stop=None, tools=None):
         calls.append([dict(m) for m in messages])
@@ -503,6 +636,9 @@ async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
             "session", "user", "usage", "assistant", "tool_call", "tool_result",
             "usage", "assistant",
         ]
+        # the turn that ended in tool calls re-picked the working bar's phrase
+        label = app.query_one("#working", WorkingLine)._label
+        assert str(label.content) == "phrase-1"  # submit picked phrase-0
 
 
 async def test_validation_failure_is_fed_back_not_executed(tmp_path, monkeypatch):
@@ -549,6 +685,12 @@ async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
 
     resumed = _connected_app(user_dir)
     async with resumed.run_test() as pilot:
+        # the footer resumes from the file: usage totals and the last speed
+        assert resumed.tokens_in == 3
+        assert resumed.tokens_out == 4
+        assert resumed.tok_s is not None
+        stats = resumed.query_one("#status", StatusBar).last_stats
+        assert "↑[b]3[/]" in stats and "↓[b]4[/]" in stats
         # the previous turn is back: in the context and in the transcript
         assert resumed.session.build_context() == [
             {"role": "user", "content": "hi"},
@@ -587,3 +729,196 @@ async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
         assert app.tokens_in == 0
         assert app.session.last_model() is not None  # the pick carries over
         assert app.session.last_model()["model"] == "gpt-oss:20b"
+
+
+# -- quality of life: palette keys, /cd, remembered model, models search ----
+
+
+async def test_palette_arrows_and_tab_complete(tmp_path):
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/")
+        await pilot.pause()  # the Changed event renders the palette
+        palette = app.query_one("#palette", OptionList)
+        assert palette.display and palette.option_count == len(COMMANDS)
+
+        await pilot.press("down")
+        await pilot.press("down")
+        assert palette.highlighted == 2
+        await pilot.press("tab")
+        assert editor.text == list(COMMANDS)[2]  # completed with the selected row
+        assert app._palette_names == [editor.text]  # the palette re-rendered around it
+
+        # with the palette closed the keys stay the editor's
+        editor.load_text("plain\ntext")
+        await pilot.pause()
+        await pilot.press("tab")
+        assert editor.text == "plain\ntext"  # tab inserted nothing
+        editor.cursor_location = (0, 0)
+        await pilot.press("down")
+        await pilot.press("up")
+        assert editor.cursor_location == (0, 0)  # the cursor moved and came back
+        assert palette.display is False
+
+        # a newline no longer keeps the palette stuck open
+        editor.load_text("/new\nmore")
+        await pilot.pause()
+        assert palette.display is False
+
+
+async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
+    (tmp_path / "projects").mkdir()
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        old = app.session.path
+        editor.load_text("/cd projects")  # relative paths resolve against the cwd
+        await pilot.press("enter")
+        await pilot.pause()
+
+        target = (tmp_path / "projects").resolve()
+        assert Path.cwd() == target
+        # the session file moved to the new cwd's folder — resume finds it there
+        assert app.session.path.parent == sessions_dir(tmp_path / "user", target)
+        assert app.session.path.exists() and not old.exists()
+        assert app.session.entries[-1]["type"] == "cd"  # record-only
+        assert str(target) in str(app.query_one(".cwd", Static).content)
+
+        # bare /cd and a missing directory are usage errors, not moves
+        editor.load_text("/cd")
+        await pilot.press("enter")
+        editor.load_text("/cd nope")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert Path.cwd() == target
+
+
+async def test_last_model_returns_on_startup_and_new(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")  # open the picker
+        await pilot.press("enter")  # pick the model
+        await app.workers.wait_for_complete()
+
+        saved = json.loads((user_dir / "last_model.json").read_text(encoding="utf-8"))
+        assert saved == {"connection": "https://ollama.com/v1", "model": "gpt-oss:20b"}
+        editor.load_text("/new")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.session.last_model()["model"] == "gpt-oss:20b"  # the fresh session gets it
+
+    # sessions wiped — a fresh install of the same user folder: the pick returns
+    # on startup without touching /models
+    shutil.rmtree(user_dir / "sessions")
+    second = PebbleApp(user_dir=user_dir)
+    async with second.run_test() as pilot:
+        assert second.model == "gpt-oss:20b"
+        assert second.model_conn["api_url"] == "https://ollama.com/v1"
+
+
+async def test_models_search_filters_as_you_type(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b", "qwen3:8b"]
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")  # opens the picker
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        # typing lands in the search bar without a click
+        assert app.focused is modal.query_one("#search", Input)
+        for key in "qwen":
+            await pilot.press(key)
+        await pilot.pause()
+        assert modal.query_one("#models", OptionList).option_count == 1
+        await pilot.press("enter")  # picks the filtered row
+        await app.workers.wait_for_complete()
+
+        assert app.model == "qwen3:8b"
+
+
+async def test_context_menu_shows_the_categories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # a cwd without AGENTS.md; restored after the test
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", "Hello there."),
+                ("usage", {"prompt_tokens": 5, "completion_tokens": 2}),
+            ]
+        ),
+    )
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        editor.load_text("/context")
+        await pilot.press("enter")
+        await pilot.pause()
+        modal = app.screen
+        assert isinstance(modal, ContextModal)
+        text = "\n".join(modal.rows)
+        assert "system prompt" in text
+        assert "AGENTS.md" in text and "not found" in text
+        assert "2 messages · 1 user · 1 assistant" in text
+        assert "tools" in text and "read · write · edit · bash" in text
+        assert "total" in text
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is editor  # the editor takes its keys back
+
+
+# -- mouse selection: release copies, toast confirms -------------------------
+
+
+async def test_selecting_text_copies_to_clipboard_and_toasts(tmp_path):
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        static = Static("hello world")
+        await app.say(static)
+        await pilot.pause()
+
+        app.screen.selections = {static: Selection.from_offsets(Offset(0, 0), Offset(5, 0))}
+        app.post_message(TextSelected())  # what the screen posts on mouse-up
+        await pilot.pause()
+
+        assert app.clipboard == "hello"
+        (notification,) = list(app._notifications)
+        assert notification.message == "Copied to Clipboard!"
+        assert notification.timeout == 2
+
+        # a plain click releases with nothing selected — no copy, no new toast
+        app.screen.selections = {}
+        app.post_message(TextSelected())
+        await pilot.pause()
+        assert app.clipboard == "hello"
+        assert len(app._notifications) == 1
+
+
+async def test_toasts_land_top_right(tmp_path):
+    # Textual's rack docks bottom by default; Pebble's styles re-dock it top
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test(notifications=True) as pilot:
+        app.notify("Copied to Clipboard!", timeout=2)
+        await pilot.pause()
+        toast = app.screen.query_one(Toast)
+        assert toast.region.y <= 3  # the top rows, not the bottom default
+        assert toast.region.right >= 70  # right-aligned on the 80-wide test screen
