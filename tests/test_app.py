@@ -10,10 +10,25 @@ from pathlib import Path
 
 from pebble.app import COMMANDS, PebbleApp
 from pebble.connections import SPINNER_TEXTS, save_connection
-from pebble.screens import ContextModal, ModelsModal, ProviderModal, ReasoningModal
-from pebble.session import Session, session_context, sessions_dir
+from pebble.screens import (
+    ContextModal,
+    ModelsModal,
+    ProviderModal,
+    ReasoningModal,
+    SessionsModal,
+)
+from pebble.session import Session, all_sessions, session_context, sessions_dir
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
-from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage, WorkingLine, plain
+from pebble.widgets import (
+    Banner,
+    StatusBar,
+    ThinkingBlock,
+    ToolCall,
+    UserMessage,
+    WorkingLine,
+    context_bar,
+    plain,
+)
 from textual.content import Content
 from textual.events import TextSelected
 from textual.geometry import Offset
@@ -154,6 +169,49 @@ async def test_working_bar_shows_a_phrase_and_hides_when_done(tmp_path, monkeypa
         release.set()
         await app.workers.wait_for_complete()
         assert bar.display is False  # hidden once the reply lands
+
+
+def test_context_bar_fills_and_warns_by_load():
+    assert "—" in context_bar(None) and "█" not in context_bar(None)  # unknown, not zero
+    assert context_bar(5).endswith("5/500k")  # small counts stay exact
+    assert context_bar(60_000).count("█") == 1  # 1.2 cells → 1
+    assert "#d29a3a" in context_bar(250_000)  # amber ≥ 50%
+    assert "#f26d6d" in context_bar(400_000)  # red ≥ 80%
+    over = context_bar(600_000)
+    assert over.count("█") == 10 and "░" not in over  # capped at the peg
+
+
+async def test_footer_context_bar_tracks_the_last_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", "Hello there."),
+                ("usage", {"prompt_tokens": 60_000, "completion_tokens": 2}),
+            ]
+        ),
+    )
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        bar = app.query_one(".ctx", Static)
+        assert "—" in str(bar.content)  # nothing served yet: unknown, not zero
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert app.ctx_tokens == 60_000
+        assert "60k/500k" in str(bar.content)
+        # rendered order: stats | ctx | cwd — pin the regions, not just storage
+        stats, ctx, cwd = (app.query_one(c, Static) for c in (".stats", ".ctx", ".cwd"))
+        assert stats.region.right <= ctx.region.x
+        assert ctx.region.right <= cwd.region.x
+
+        editor.load_text("/new")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.ctx_tokens is None  # a fresh session has served nothing
+        assert "—" in str(bar.content)
 
 
 async def test_prompt_without_a_model_is_rejected(tmp_path):
@@ -568,6 +626,50 @@ def test_usage_totals_sums_tokens_and_keeps_the_last_speed(tmp_path):
     assert session.usage_totals() == (9, 7, 12.5)
 
 
+def test_last_prompt_tokens_is_the_last_request_not_the_sum(tmp_path):
+    session = Session.create(tmp_path / "user", tmp_path)
+    assert session.last_prompt_tokens() is None  # nothing served yet
+    session.append("usage", promptTokens=5, completionTokens=2)
+    session.append("usage", promptTokens=9, completionTokens=4, tokPerSec=10.0)
+    assert session.last_prompt_tokens() == 9
+
+
+def test_session_cwd_and_title_read_the_record(tmp_path):
+    user = tmp_path / "user"
+    session = Session.create(user, tmp_path / "alpha")
+    assert session.title == session.name  # no prompts yet: the s-tag stands in
+    session.append("user", content="fix the\nlogin   bug")
+    assert session.cwd == str(tmp_path / "alpha")
+    assert session.title == "fix the login bug"  # one line, runs collapsed
+    long = Session.create(user, tmp_path / "alpha")
+    long.append("user", content=" ".join(["word"] * 60))
+    assert len(long.title) == 49 and long.title.endswith("…")  # truncated
+    session.move(user, tmp_path / "gamma")
+    assert session.cwd == str(tmp_path / "alpha")  # the file moved, the origin stays
+    session.append("cd", cwd=str(tmp_path / "gamma"))
+    assert session.cwd == str(tmp_path / "gamma")  # the newest cd entry wins
+
+
+def test_all_sessions_groups_by_record_and_orders_newest_first(tmp_path):
+    user = tmp_path / "user"
+    one = Session.create(user, tmp_path / "alpha")
+    one.append("user", content="older")
+    two = Session.create(user, tmp_path / "alpha")
+    two.append("user", content="newer")
+    elsewhere = Session.create(user, tmp_path / "beta")  # another working folder
+    elsewhere.append("user", content="elsewhere")
+    # filenames carry the creation time — rename for a deterministic order
+    one.path.rename(one.path.with_name("20260101-000001_one.jsonl"))
+    two.path.rename(two.path.with_name("20260102-000002_two.jsonl"))
+
+    groups = all_sessions(user)
+    assert [folder for folder, _ in groups] == [
+        str(tmp_path / "beta"), str(tmp_path / "alpha"),
+    ]  # folders by their newest session
+    assert [s.title for s in groups[0][1]] == ["elsewhere"]
+    assert [s.title for s in groups[1][1]] == ["newer", "older"]  # newest first
+
+
 def test_toolcall_title_survives_a_truncated_bracket_pair():
     """Regression: a '[System.Environment]' cut in half by the 57-char title
     limit once swallowed the title's '[dim]' tag and orphaned its '[/]' — the
@@ -689,6 +791,7 @@ async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
         assert resumed.tokens_in == 3
         assert resumed.tokens_out == 4
         assert resumed.tok_s is not None
+        assert resumed.ctx_tokens == 3  # the context bar restores from the file
         stats = resumed.query_one("#status", StatusBar).last_stats
         assert "↑[b]3[/]" in stats and "↓[b]4[/]" in stats
         # the previous turn is back: in the context and in the transcript
@@ -726,6 +829,7 @@ async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
 
         assert app.session is not old
         assert app.session.build_context() == []
+        assert app.ctx_tokens is None  # a fresh session has served nothing
         assert app.tokens_in == 0
         assert app.session.last_model() is not None  # the pick carries over
         assert app.session.last_model()["model"] == "gpt-oss:20b"
@@ -793,6 +897,121 @@ async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monk
         await pilot.press("enter")
         await pilot.pause()
         assert Path.cwd() == target
+
+
+async def test_sessions_menu_resumes_across_folders(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
+    user_dir = tmp_path / "user"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()  # the recorded folder must exist for the chdir
+    other = Session.create(user_dir, elsewhere)
+    other.append("user", content="fix the login bug")
+    other.append("assistant", content="done")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        banner = app.query_one(Banner)
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        assert isinstance(modal, SessionsModal)
+        # the current folder's group leads and is marked; the other follows
+        assert modal.here == modal.groups[0][0] == str(tmp_path)
+        assert modal.groups[1][0] == str(elsewhere)
+        options = modal.query_one("#sessions", OptionList)
+        assert options.highlighted == 1  # the current session, never the heading
+        assert modal.shown[1][1].path == app.session.path
+        await pilot.press("down")  # one press: arrows skip the folder heading
+        assert options.highlighted == 3
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert Path.cwd() == elsewhere.resolve()  # the cwd followed the session
+        assert app.session.path == other.path
+        assert app.session.build_context() == [
+            {"role": "user", "content": "fix the login bug"},
+            {"role": "assistant", "content": "done"},
+        ]
+        assert len(app.query(UserMessage)) == 1  # replayed into the transcript
+        assert app.query_one(Banner) is not banner  # rebuilt, like on_mount
+        assert str(elsewhere.resolve()) in str(app.query_one(".cwd", Static).content)
+
+
+async def test_sessions_search_filters_and_escape_keeps_the_session(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    user_dir = tmp_path / "user"
+    one = Session.create(user_dir, tmp_path)
+    one.append("user", content="fix the login bug")
+    two = Session.create(user_dir, tmp_path)
+    two.append("user", content="refactor the tools")
+    app = PebbleApp(user_dir=user_dir)  # resumes whichever file sorts newest
+    async with app.run_test() as pilot:
+        before_session = app.session
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        options = modal.query_one("#sessions", OptionList)
+        assert options.option_count == 3  # the folder heading + both sessions
+        # the resumed session is marked in its row
+        current_row = next(
+            i for i, row in enumerate(modal.shown)
+            if row[0] == "session" and row[1].path == app.session.path
+        )
+        assert "current" in str(options.get_option_at_index(current_row).prompt)
+        assert app.focused is modal.query_one("#search", Input)  # type without a click
+
+        for key in "login":
+            await pilot.press(key)
+        await pilot.pause()
+        assert options.option_count == 2  # folders with no match hide
+        assert "fix the login bug" in str(options.get_option_at_index(1).prompt)
+
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+        assert app.session is before_session  # escape changed nothing
+
+
+async def test_sessions_pick_current_is_a_noop(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        before_session = app.session
+        banner = app.query_one(Banner)
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        await pilot.press("enter")  # the highlight starts on the current session
+        await app.workers.wait_for_complete()
+
+        assert app.session is before_session  # nothing reloaded
+        assert app.query_one(Banner) is banner  # the transcript was not rebuilt
+        assert Path.cwd() == tmp_path
+
+
+async def test_sessions_refused_while_a_response_streams(tmp_path, monkeypatch):
+    release = threading.Event()
+
+    def blocked(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)  # hold the stream open: the worker stays busy
+        yield ("content", "done")
+
+    monkeypatch.setattr("pebble.app.stream_chat", blocked)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await pilot.pause()
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert not isinstance(app.screen, SessionsModal)  # refused, not opened
+        before_session = app.session
+        release.set()
+        await app.workers.wait_for_complete()
+        assert app.session is before_session  # and nothing switched
 
 
 async def test_last_model_returns_on_startup_and_new(tmp_path, monkeypatch):

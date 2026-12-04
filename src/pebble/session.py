@@ -48,6 +48,24 @@ class Session:
     def name(self) -> str:
         return f"s-{self.tag}"
 
+    @property
+    def cwd(self) -> str | None:
+        """The working directory this session belongs to, from the record —
+        the newest cd entry, else the session's origin. The folder name on
+        disk is mangled and lossy; only the record is the truth."""
+        for entry in reversed(self.entries):
+            if entry["type"] in ("session", "cd") and entry.get("cwd"):
+                return entry["cwd"]
+        return None
+
+    @property
+    def title(self) -> str:
+        """A human name for the sessions menu: the first prompt on one
+        line, else the s-tag."""
+        first = next((e["content"] for e in self.entries if e["type"] == "user"), None)
+        first = " ".join((first or "").split())
+        return f"{first[:48]}…" if len(first) > 48 else first or self.name
+
     @classmethod
     def create(cls, user_dir: Path, cwd: Path) -> "Session":
         folder = sessions_dir(user_dir, cwd)
@@ -101,6 +119,13 @@ class Session:
         speeds = [e["tokPerSec"] for e in usage if e.get("tokPerSec")]
         return tokens_in, tokens_out, speeds[-1] if speeds else None
 
+    def last_prompt_tokens(self) -> int | None:
+        """The context size of the last request served — the API's own
+        count, for the footer bar. Not a running total: the last request
+        is the context."""
+        usage = [e for e in self.entries if e["type"] == "usage"]
+        return usage[-1].get("promptTokens") if usage else None
+
 
 def load_latest(user_dir: Path, cwd: Path) -> Session | None:
     """The newest session file for this working directory, or None."""
@@ -109,6 +134,22 @@ def load_latest(user_dir: Path, cwd: Path) -> Session | None:
         return None
     files = sorted(folder.glob("*.jsonl"))
     return Session(files[-1]) if files else None
+
+
+def all_sessions(user_dir: Path) -> list[tuple[str, list[Session]]]:
+    """(recorded cwd, its sessions) for every working folder — grouped by
+    the record each file carries, never the mangled folder names, which
+    are lossy. Sessions newest first (filenames sort by creation time),
+    folders by their newest session."""
+    groups: dict[str, list[Session]] = {}
+    for file in (user_dir / "sessions").glob("*/*.jsonl"):
+        session = Session(file)
+        if session.cwd is None:
+            continue  # no metadata line: not a Pebble session
+        groups.setdefault(session.cwd, []).append(session)
+    for sessions in groups.values():
+        sessions.sort(key=lambda s: s.path.name, reverse=True)
+    return sorted(groups.items(), key=lambda kv: kv[1][0].path.name, reverse=True)
 
 
 def session_context(entries: list[dict], leaf: str | None) -> list[dict]:

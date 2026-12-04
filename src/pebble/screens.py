@@ -1,8 +1,9 @@
-"""Modal screens for /connect and /models — overlays above the main UI."""
+"""Modal screens for /connect, /models and /sessions — overlays above the main UI."""
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -12,7 +13,8 @@ from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .connections import PROFILES, fetch_models, level_name
-from .widgets import PromptInput
+from .session import Session
+from .widgets import PromptInput, plain
 
 GATHER_TIMEOUT = 15  # seconds per connection; a hang must become a visible error row
 
@@ -177,6 +179,104 @@ class ModelsModal(ModalScreen[tuple | None]):
                 self._errors.append(f"✗ gather failed: {err}")
                 self._gathering = False
                 self._refresh_options()
+
+
+class SessionsModal(ModalScreen[Session | None]):
+    """/sessions: every working folder's sessions, the current folder's
+    first. Typing filters by name (folders with no match hide), Enter
+    resumes, Escape closes."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Close"),
+        # the search Input is focused, so these only reach the screen unbound
+        Binding("up", "cursor_up", show=False),
+        Binding("down", "cursor_down", show=False),
+    ]
+
+    def __init__(self, groups: list[tuple[str, list[Session]]], current: Session) -> None:
+        super().__init__()
+        self.current = current
+        # the current folder's group always leads; its record names the
+        # folder, so compare resolved paths, not exact strings
+        here = Path.cwd().resolve()
+        mine = next(((f, s) for f, s in groups if Path(f).resolve() == here), None)
+        self.here = mine[0] if mine else None
+        self.groups = ([mine] if mine else []) + [g for g in groups if g[0] != self.here]
+        self.shown: list[tuple[str, object]] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="menu"):
+            yield Label("Sessions — enter resumes · esc closes")
+            yield Input(placeholder="type to filter", id="search")
+            yield OptionList(id="sessions")
+
+    def on_mount(self) -> None:
+        self.query_one("#search", Input).focus()  # typing filters — no click needed
+        self._refresh_options()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._refresh_options()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._pick()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        # mouse clicks map 1:1 onto the rows; headings are disabled, so
+        # only session rows can fire this
+        row = self.shown[event.option_index] if event.option_index < len(self.shown) else None
+        if row is not None and row[0] == "session":
+            self.dismiss(row[1])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#sessions", OptionList).action_cursor_up()
+
+    def action_cursor_down(self) -> None:
+        self.query_one("#sessions", OptionList).action_cursor_down()
+
+    def _pick(self) -> None:
+        """Enter: resume the highlighted session — arrows skip the
+        disabled folder headings, so the highlight never rests on one."""
+        highlighted = self.query_one("#sessions", OptionList).highlighted
+        if highlighted is not None and self.shown[highlighted][0] == "session":
+            self.dismiss(self.shown[highlighted][1])
+
+    def _row(self, session: Session) -> str:
+        day = session.entries[-1]["ts"][:10]  # the last activity date
+        mark = "  ·  current" if session.path == self.current.path else ""
+        return f"{plain(session.title)}  ·  {day}  ·  {session.name}{mark}"
+
+    def _refresh_options(self) -> None:
+        """Rebuild the rows and the list around the filter. Folder
+        headings are disabled rows (arrows skip them), the current one
+        marked with ►. (Named to not shadow Widget._render.)"""
+        needle = self.query_one("#search", Input).value.strip().lower()
+        self.shown = []
+        options: list[str | Option] = []
+        for folder, sessions in self.groups:
+            matching = [
+                s for s in sessions
+                if not needle or needle in f"{s.title} {s.name}".lower()
+            ]
+            if needle and not matching:
+                continue  # a filter hides folders with no name match
+            head = ("► " if folder == self.here else "") + plain(folder)
+            self.shown.append(("folder", folder))
+            options.append(Option(head, disabled=True))
+            for s in matching:
+                self.shown.append(("session", s))
+                options.append(self._row(s))
+        if not options:
+            options = [Option("(no sessions)", disabled=True)]
+        option_list = self.query_one("#sessions", OptionList)
+        option_list.clear_options().add_options(options)
+        # land on the first session, never a heading — a programmatic
+        # highlight may rest on a disabled row, which Enter must not pick
+        option_list.highlighted = next(
+            (i for i, row in enumerate(self.shown) if row[0] == "session"), None
+        )
 
 
 def _level_option(value: object, default: object, current: object) -> str:
