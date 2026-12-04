@@ -1,19 +1,25 @@
 """Smoke tests driven through Textual's Pilot: the conversation loop works end
 to end. Chat streams come from a fake stream_chat — no model, no network."""
 
+import itertools
 import json
 import shutil
+import threading
 import time
 from pathlib import Path
 
 from pebble.app import COMMANDS, PebbleApp
-from pebble.connections import save_connection
+from pebble.connections import SPINNER_TEXTS, save_connection
 from pebble.screens import ContextModal, ModelsModal, ProviderModal, ReasoningModal
 from pebble.session import Session, session_context, sessions_dir
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
-from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage, plain
+from pebble.widgets import StatusBar, ThinkingBlock, ToolCall, UserMessage, WorkingLine, plain
 from textual.content import Content
+from textual.events import TextSelected
+from textual.geometry import Offset
+from textual.selection import Selection
 from textual.widgets import Input, Markdown, OptionList, Static, TextArea
+from textual.widgets._toast import Toast  # private path — Textual doesn't export it
 
 
 def _connected_app(user_dir, model="gpt-oss:20b"):
@@ -116,6 +122,38 @@ async def test_escape_stops_the_stream(tmp_path, monkeypatch):
         await pilot.pause()
 
         assert len(app.query(".aborted")) == 1
+
+
+async def test_working_bar_shows_a_phrase_and_hides_when_done(tmp_path, monkeypatch):
+    release = threading.Event()
+
+    def blocked(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)  # hold the stream open: the bar must be visible
+        yield ("content", "done")
+
+    monkeypatch.setattr("pebble.app.stream_chat", blocked)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        bar = app.query_one("#working", WorkingLine)
+        assert bar.display is True  # shown while the model works
+        assert str(bar._label.content) in SPINNER_TEXTS  # a phrase from the list
+        # the phrase must RENDER beside the diamond, not just sit in storage —
+        # Textual's default width fills the container, which once pushed the
+        # label off-screen while every content assert stayed green
+        label, diamond = bar._label, bar._diamond
+        assert label.region.x > diamond.region.x
+        assert label.region.width == len(str(label.content))  # auto-sized, on-screen
+        bar.set_label("no [/] swallowing [b]this")  # the file is user-editable
+        assert str(bar._label.content) == plain("no [/] swallowing [b]this")
+
+        release.set()
+        await app.workers.wait_for_complete()
+        assert bar.display is False  # hidden once the reply lands
 
 
 async def test_prompt_without_a_model_is_rejected(tmp_path):
@@ -522,6 +560,14 @@ def test_tool_entries_group_into_openai_messages():
     ]
 
 
+def test_usage_totals_sums_tokens_and_keeps_the_last_speed(tmp_path):
+    session = Session.create(tmp_path / "user", tmp_path)
+    session.append("usage", promptTokens=5, completionTokens=2, tokPerSec=10.0)
+    session.append("usage", promptTokens=1, completionTokens=1)  # no speed measured
+    session.append("usage", promptTokens=3, completionTokens=4, tokPerSec=12.5)
+    assert session.usage_totals() == (9, 7, 12.5)
+
+
 def test_toolcall_title_survives_a_truncated_bracket_pair():
     """Regression: a '[System.Environment]' cut in half by the 57-char title
     limit once swallowed the title's '[dim]' tag and orphaned its '[/]' — the
@@ -549,6 +595,10 @@ def test_plain_escapes_every_bracket_for_textual_markup():
 async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
     target = tmp_path / "note.txt"
     calls = []
+    counter = itertools.count()
+    monkeypatch.setattr(  # deterministic phrases: pick 0 = submit, pick 1 = the turn
+        "pebble.app.random.choice", lambda seq: f"phrase-{next(counter)}"
+    )
 
     def fake(conn, model, messages, effort=None, stop=None, tools=None):
         calls.append([dict(m) for m in messages])
@@ -586,6 +636,9 @@ async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
             "session", "user", "usage", "assistant", "tool_call", "tool_result",
             "usage", "assistant",
         ]
+        # the turn that ended in tool calls re-picked the working bar's phrase
+        label = app.query_one("#working", WorkingLine)._label
+        assert str(label.content) == "phrase-1"  # submit picked phrase-0
 
 
 async def test_validation_failure_is_fed_back_not_executed(tmp_path, monkeypatch):
@@ -632,6 +685,12 @@ async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
 
     resumed = _connected_app(user_dir)
     async with resumed.run_test() as pilot:
+        # the footer resumes from the file: usage totals and the last speed
+        assert resumed.tokens_in == 3
+        assert resumed.tokens_out == 4
+        assert resumed.tok_s is not None
+        stats = resumed.query_one("#status", StatusBar).last_stats
+        assert "↑[b]3[/]" in stats and "↓[b]4[/]" in stats
         # the previous turn is back: in the context and in the transcript
         assert resumed.session.build_context() == [
             {"role": "user", "content": "hi"},
@@ -825,3 +884,41 @@ async def test_context_menu_shows_the_categories(tmp_path, monkeypatch):
         await pilot.press("escape")
         await pilot.pause()
         assert app.focused is editor  # the editor takes its keys back
+
+
+# -- mouse selection: release copies, toast confirms -------------------------
+
+
+async def test_selecting_text_copies_to_clipboard_and_toasts(tmp_path):
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        static = Static("hello world")
+        await app.say(static)
+        await pilot.pause()
+
+        app.screen.selections = {static: Selection.from_offsets(Offset(0, 0), Offset(5, 0))}
+        app.post_message(TextSelected())  # what the screen posts on mouse-up
+        await pilot.pause()
+
+        assert app.clipboard == "hello"
+        (notification,) = list(app._notifications)
+        assert notification.message == "Copied to Clipboard!"
+        assert notification.timeout == 2
+
+        # a plain click releases with nothing selected — no copy, no new toast
+        app.screen.selections = {}
+        app.post_message(TextSelected())
+        await pilot.pause()
+        assert app.clipboard == "hello"
+        assert len(app._notifications) == 1
+
+
+async def test_toasts_land_top_right(tmp_path):
+    # Textual's rack docks bottom by default; Pebble's styles re-dock it top
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test(notifications=True) as pilot:
+        app.notify("Copied to Clipboard!", timeout=2)
+        await pilot.pause()
+        toast = app.screen.query_one(Toast)
+        assert toast.region.y <= 3  # the top rows, not the bottom default
+        assert toast.region.right >= 70  # right-aligned on the 80-wide test screen

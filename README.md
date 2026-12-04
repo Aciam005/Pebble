@@ -10,7 +10,9 @@ token usage in the footer — and tool calls (`read` / `write` / `edit` / `bash`
 real, their results feeding back into the stream. Sessions are append-only JSONL trees in
 `user/sessions/`, resumed on launch; the last model pick returns on every start-up, and
 `/cd` moves the working directory (the current session moves with it). `/thinking` picks
-the level from a menu, `/context` shows what the model sees.
+the level from a menu, `/context` shows what the model sees. While the model works, a
+spinning-diamond bar (a random phrase from `user/spinner_texts.json`) runs above the
+editor, and drag-selecting text copies it on release.
 
 ## Run
 
@@ -32,6 +34,7 @@ uv run pebble
 | `Ctrl+T` | show / hide thinking blocks |
 | `Escape` | stop the response / close a menu |
 | `Ctrl+Q` | quit |
+| Mouse drag | select transcript text — releasing the button copies it to the clipboard |
 
 ## Connect & models
 
@@ -51,12 +54,19 @@ on the next start-up and on `/new`.
 
 ## Chat
 
-Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the transcript.
-The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last reply's
-generation speed in tok/s — and cost stays `$0.00` until providers expose prices by API.
-The working directory sits in the footer's right corner. The thinking level each request
-sends is the model's remembered pick (from the `/models` or `/thinking` menu), else the
-connection's default.
+Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the transcript,
+while a spinning-diamond bar works above the editor — a random phrase each agent turn
+(a fresh pick whenever the model loops through tool calls), from
+`user/spinner_texts.json` (seeded with defaults on first launch; edit the file to
+customize). The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last
+reply's generation speed in tok/s — both restored on the next launch — and cost stays
+`$0.00` until providers expose prices by API. The working directory sits in the footer's
+right corner. The thinking level each request sends is the model's remembered pick (from
+the `/models` or `/thinking` menu), else the connection's default.
+
+Selecting text with the mouse copies it to the clipboard on release; a two-second toast
+in the top-right corner confirms it. shortcut: OSC 52 — plain conhost ignores it, and the
+editor keeps its own native drag-select.
 
 When the model calls a tool, Pebble coerces its arguments against the schema
 (`"50"` → `50`), validates the rest, and runs it — a failed validation becomes terse

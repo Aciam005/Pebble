@@ -5,9 +5,9 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
-from textual.widgets import Collapsible, LoadingIndicator, Static, TextArea
+from textual.widgets import Collapsible, Static, TextArea
 
-THINKING_LEVELS = ("none", "medium", "high")  # generic cycle when a model's levels are unknown
+THINKING_LEVELS = ("none", "medium", "high")  # generic fallback when a model's levels are unknown
 
 
 def plain(text: str) -> str:
@@ -37,15 +37,30 @@ class UserMessage(Static):
         super().__init__(f"[b cyan]❯[/] {plain(text)}", classes="user")
 
 
-class ThinkingLine(Horizontal):
-    """'thinking…' spinner row shown while the model works."""
+class WorkingLine(Horizontal):
+    """The '◆ Cogitating…' bar above the editor, shown while the model works."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            LoadingIndicator(),
-            Static("[i]thinking…[/]", classes="dim-italic"),
-            classes="spinner",
-        )
+    FRAMES = "◇◈◆◈"  # a diamond, filling and emptying
+
+    def __init__(self, id: str | None = None) -> None:
+        # direct references: query_one(Static) is ambiguous when a container
+        # holds several — hold the child you update
+        self._frame = 0
+        self._diamond = Static(self.FRAMES[0], classes="diamond")
+        self._label = Static("", classes="dim-italic")
+        super().__init__(self._diamond, self._label, id=id)
+
+    def on_mount(self) -> None:
+        self.set_interval(0.12, self._spin)
+
+    def _spin(self) -> None:
+        if not self.display:
+            return  # idle: the interval ticks, nothing re-renders
+        self._frame = (self._frame + 1) % len(self.FRAMES)
+        self._diamond.update(self.FRAMES[self._frame])
+
+    def set_label(self, text: str) -> None:
+        self._label.update(plain(text))  # the file is user-editable — brackets stay inert
 
 
 class ThinkingBlock(Collapsible):

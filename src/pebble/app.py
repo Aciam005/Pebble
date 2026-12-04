@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ from .connections import (
     load_connections,
     load_last_model,
     load_model_reasoning,
+    load_spinner_texts,
     save_connection,
     save_last_model,
     save_model_reasoning,
@@ -45,9 +47,9 @@ from .widgets import (
     PromptInput,
     StatusBar,
     ThinkingBlock,
-    ThinkingLine,
     ToolCall,
     UserMessage,
+    WorkingLine,
     plain,
 )
 
@@ -84,6 +86,7 @@ class PebbleApp(App[None]):
         self.model_levels: dict | None = None  # its /api/show thinking metadata
         self.user_dir = user_dir or Path.cwd() / "user"
         self.connections: list[dict] = []
+        self._spinner_texts: list[str] = []  # loaded in on_mount (seeds user/spinner_texts.json)
         self.session: Session | None = None  # created in on_mount (resume or fresh)
         self.tokens_in = 0  # session totals since /new
         self.tokens_out = 0
@@ -98,6 +101,7 @@ class PebbleApp(App[None]):
         with VerticalScroll(id="transcript"):
             yield Banner()
         yield OptionList(id="palette")
+        yield WorkingLine(id="working")
         yield PromptInput(id="prompt")
         yield StatusBar(id="status")
 
@@ -107,6 +111,9 @@ class PebbleApp(App[None]):
         self.session = load_latest(self.user_dir, Path.cwd()) or Session.create(
             self.user_dir, Path.cwd()
         )
+        self._spinner_texts = load_spinner_texts(self.user_dir)
+        # the footer resumes from the file: usage lines carry the totals
+        self.tokens_in, self.tokens_out, self.tok_s = self.session.usage_totals()
         self._restore_model()
         self.query_one("#palette", OptionList).display = False
         await self._replay()
@@ -361,6 +368,9 @@ class PebbleApp(App[None]):
         if self._stop is not None:
             self._stop.set()  # a replaced response stops reading its old stream
         self._stop = threading.Event()
+        working = self.query_one("#working", WorkingLine)
+        working.set_label(random.choice(self._spinner_texts))
+        working.display = True
         self._worker = self.run_worker(self._respond(), group="response", exclusive=True)
 
     def system_message(self) -> dict:
@@ -424,7 +434,7 @@ class PebbleApp(App[None]):
         conn, model = self.model_conn, self.model
         effort = reasoning_effort(conn, self.user_dir, model)
         system = self.system_message()
-        spinner = ThinkingLine()
+        stop = self._stop  # identity: only the current response may hide the bar
         thinking: ThinkingBlock | None = None
         reply: Markdown | None = None
         reply_text = ""
@@ -432,8 +442,6 @@ class PebbleApp(App[None]):
         gen_start: float | None = None  # first content byte: tok/s measures generation
         try:
             while True:
-                spinner = ThinkingLine()
-                await self.say(spinner)
                 stream = stream_chat(
                     conn, model, [system] + self.session.build_context(),
                     effort, self._stop, TOOLS,
@@ -452,7 +460,6 @@ class PebbleApp(App[None]):
                         thinking.append(value)
                     elif kind == "content":
                         if reply is None:
-                            await self._remove_widget(spinner)
                             reply = Markdown("")
                             await self.say(reply)
                             gen_start = time.perf_counter()
@@ -469,6 +476,11 @@ class PebbleApp(App[None]):
                 usage, gen_start = None, None
                 if not calls:
                     break
+                # this turn ended in tool calls — the next leg is a new turn,
+                # so the working bar picks a fresh phrase
+                self.query_one("#working", WorkingLine).set_label(
+                    random.choice(self._spinner_texts)
+                )
                 # a tool turn: record it, run every call, feed the results back
                 self.session.append("assistant", content=reply_text)
                 for call in calls:
@@ -490,8 +502,8 @@ class PebbleApp(App[None]):
         finally:
             if reply_text:  # keep the turn (partial on abort) for the next request
                 self.session.append("assistant", content=reply_text)
-            # call_after_refresh: safe to run even when the worker is cancelled
-            self.call_after_refresh(self._remove_widget, spinner)
+            if self._stop is stop:  # a replaced response owns the bar now
+                self.query_one("#working").display = False
             self.refresh_status()
 
     def _run_tool(self, call: dict) -> str:
@@ -517,19 +529,30 @@ class PebbleApp(App[None]):
             return
         self.tokens_in += usage.get("prompt_tokens") or 0
         self.tokens_out += usage.get("completion_tokens") or 0
-        self.session.append(
-            "usage",
-            promptTokens=usage.get("prompt_tokens"),
-            completionTokens=usage.get("completion_tokens"),
-        )
+        tok_s = None
         if gen_start is not None and usage.get("completion_tokens"):
             elapsed = time.perf_counter() - gen_start
             if elapsed > 0:
-                self.tok_s = usage["completion_tokens"] / elapsed
+                tok_s = usage["completion_tokens"] / elapsed
+                self.tok_s = tok_s
+        self.session.append(  # the footer restores from these on resume
+            "usage",
+            promptTokens=usage.get("prompt_tokens"),
+            completionTokens=usage.get("completion_tokens"),
+            tokPerSec=None if tok_s is None else round(tok_s, 1),
+        )
 
-    async def _remove_widget(self, widget: Widget) -> None:
-        if widget.is_mounted:
-            await widget.remove()
+    # -- mouse selection -----------------------------------------------------
+
+    def on_text_selected(self) -> None:
+        """The screen posts this on every mouse-up; a real drag-selection
+        copies and toasts, a plain click does nothing. shortcut: OSC 52 —
+        plain conhost ignores it; the internal clipboard is still set."""
+        text = self.screen.get_selected_text()
+        if not text:
+            return
+        self.copy_to_clipboard(text)
+        self.notify("Copied to Clipboard!", timeout=2)
 
     # -- thinking level -----------------------------------------------------
 

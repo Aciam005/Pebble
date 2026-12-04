@@ -18,6 +18,15 @@ from urllib.parse import urlsplit
 
 REASONING_EFFORT = "high"  # default saved per connection; chat requests will send it
 
+SPINNER_TEXTS = (  # seeded into user/spinner_texts.json — edit the file to customize the bar
+    "Cogitating...",
+    "Hitting Keyboards...",
+    "Slamming head against wall...",
+    "Reticulating splines...",
+    "Bribing the tokens...",
+    "Reading the manual...",
+)
+
 PROFILES = {
     "custom": {"label": "Custom (OpenAI-Compatible)"},
     "ollama": {
@@ -59,6 +68,29 @@ def save_connection(
     conns.append(conn)
     connections_path(user_dir).write_text(json.dumps(conns, indent=2), encoding="utf-8")
     return conns
+
+
+def spinner_texts_path(user_dir: Path) -> Path:
+    return user_dir / "spinner_texts.json"
+
+
+def load_spinner_texts(user_dir: Path) -> list[str]:
+    """The working bar's phrases: user/spinner_texts.json, seeded with the
+    defaults on first launch. A missing, corrupt, or emptied file never
+    blocks a boot — the defaults serve."""
+    path = spinner_texts_path(user_dir)
+    if not path.exists():
+        path.write_text(json.dumps(SPINNER_TEXTS, indent=2), encoding="utf-8")
+        return list(SPINNER_TEXTS)
+    try:
+        texts = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return list(SPINNER_TEXTS)  # shortcut: a corrupt file is left alone, defaults serve
+    if isinstance(texts, list):
+        strings = [t for t in texts if isinstance(t, str)]
+        if strings:
+            return strings
+    return list(SPINNER_TEXTS)
 
 
 def fetch_models(conn: dict) -> list[str]:

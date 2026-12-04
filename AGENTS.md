@@ -12,7 +12,11 @@ launch. QoL pass: the command palette completes with ↑/↓ + Tab, `/cd` moves 
 directory (the session moves with it), the last model pick returns on start-up and `/new`,
 and the `/models` list filters as you type. Second pass: `/thinking` opens the levels menu
 (the Shift+Tab cycle is gone), `/context` shows what the model sees by category, and the
-banner shed its mock-era "loaded" line. Prices land later.
+banner shed its mock-era "loaded" line. Third pass: the transcript's loading-dots spinner
+is gone — a spinning-diamond working bar (a random phrase from `user/spinner_texts.json`)
+runs above the editor while the model works, the footer's token and speed counters resume
+with the session file, and drag-selecting text copies it on release (toast top-right).
+Prices land later.
 
 
 ## Commands
@@ -27,14 +31,14 @@ uv run pytest    # run the tests
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume) |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide, the footer restore on mount, and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/context` category breakdown |
-| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
+| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`user/connections.json`, `user/model_prefs.json`, `user/last_model.json`, `user/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd` |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
-| `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level) |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar`) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
 | `src/pebble/__init__.py` | Package marker only |
 | `pyproject.toml` | uv project, `pebble` entry point, dev deps |
 | `README.md` | User-facing run instructions + key table |
@@ -43,18 +47,24 @@ uv run pytest    # run the tests
 
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
   behaviour (reply and reasoning reconstruct exactly, usage reaches the footer, escape aborts,
-  tool calls execute and feed back, validation failures reach the model without executing,
+  tool calls execute and feed back (the working bar re-picking its phrase between
+  turns), validation failures reach the model without executing,
   sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
   `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
   returns on a fresh boot and `/new`, the `/models` search filters as you type, the
-  `/thinking` menu with its generic fallback, Shift+Tab staying dead, the `/context` rows).
-  They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
+  `/thinking` menu with its generic fallback, Shift+Tab staying dead, the `/context` rows,
+  the working bar shown mid-stream and hidden after (its phrase rendered beside the
+  diamond), the footer restoring from the file
+  across a restart, select-to-copy with its plain-click no-op, and toasts docking
+  top-right). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
   the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
-  coercion/validation/execution, the session tree, and the markup escape (`plain()`'s
-  parser round-trip, the truncated-bracket `ToolCall` title) are unit-tested directly.
+  coercion/validation/execution, the session tree (including `usage_totals`), and the markup
+  escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
+  unit-tested directly.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
-- `user/` — saved connections and per-model thinking-level picks plus the last picked model
-  (`connections.json`, `model_prefs.json`, `last_model.json`; gitignored, created at startup),
+- `user/` — saved connections, per-model thinking-level picks, the last picked model, and
+  the working bar's phrases (`connections.json`, `model_prefs.json`, `last_model.json`,
+  `spinner_texts.json`; gitignored, created at startup),
   and `sessions/` — one append-only JSONL file per session, organized by working directory.
   Tests point it at a tmp folder, so they never touch the network or the real session files.
 
@@ -64,8 +74,9 @@ uv run pytest    # run the tests
   exactly as the API sent them, never re-split — `Markdown.append` concatenates raw, so reshaping
   chunks is how words once glued together at seams ("reproduceit").
 - **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
-  Escape stop / close menus, Ctrl+Q quit — and while the command
-  palette is open, ↑/↓ move its suggestion and Tab completes it.
+  Escape stop / close menus, Ctrl+Q quit — while the command
+  palette is open, ↑/↓ move its suggestion and Tab completes it, and releasing a mouse
+  drag-selection copies it.
 - **Binding actions are `action_*` methods**: a binding dispatches to the method named
   `action_<name>` — a plain method of the same name silently never runs. Shift+Tab was dead
   in the mock era this way (the binding is since gone); the palette's ↑/↓/Tab bindings on
@@ -155,4 +166,38 @@ uv run pytest    # run the tests
   immediately — no click), ↑/↓ are screen bindings routed to the list, Enter on the Input
   picks the highlighted row. The filter survives the gather: the worker's final row lands
   in `_refresh_options` — so a filter typed mid-gather re-applies when models arrive.
+- **The working bar is one persistent widget, owned by the current response**:
+  `start_response` picks a random phrase from `user/spinner_texts.json` (seeded with
+  defaults on first launch; a missing, corrupt, or emptied file falls back to them, never
+  a boot crash — loaded once in `on_mount`) and shows `#working`; each stream leg that
+  ends in tool calls re-picks it — a fresh text every agent turn
+  (`test_tool_calls_execute_and_feed_back` pins the re-pick); `_respond`'s `finally`
+  hides it **only when its stop event is still `self._stop`** — a replaced response's
+  cancelled worker must not hide its successor's bar. The transcript `LoadingIndicator`
+  (mounted per stream leg) is gone; the bar's interval ticks but skips re-rendering while
+  hidden. The phrase goes through `plain()` — the file is user-editable.
+  `test_working_bar_shows_a_phrase_and_hides_when_done` pins show, phrase, and hide.
+- **Children of a `Horizontal` need explicit widths**: Textual's base widget fills the
+  container, so the first child pushes the rest off-screen — the old `ThinkingLine`'s
+  `LoadingIndicator` (`width: 100%`) silently hid its "thinking…" label, and the working
+  bar's diamond did the same to its phrase while every stored-content assert stayed green.
+  `#working .diamond` is `width: 1`, its label `width: auto` (`#status` pins its cells the
+  same way); and pin the RENDERED region, never just the stored content — the working-bar
+  test asserts the label sits beside the diamond, sized to its phrase.
+- **The footer resumes from the session file**: every `usage` entry records `tokPerSec`
+  alongside the token counts, `on_mount` restores `tokens_in`/`tokens_out`/`tok_s` via
+  `Session.usage_totals()` (sums the file — fine while the tree has no branching UI),
+  and `/new` resets them. No other UI state persists across restarts.
+- **Releasing a mouse selection copies it**: Textual posts `TextSelected` on every mouse-up;
+  the app handler copies `screen.get_selected_text()` and toasts "Copied to Clipboard!"
+  for 2s — an empty selection (a plain click) is a no-op. shortcut: OSC 52 — plain
+  conhost ignores it (the internal clipboard is still set), and the editor keeps native
+  `TextArea` selection, which does not fire `TextSelected`.
+  `test_selecting_text_copies_to_clipboard_and_toasts` pins both paths.
+- **The toast rack docks top**: Textual's default docks bottom (over the editor); one CSS
+  rule in `styles.tcss` re-docks it, so every notification — the copy toast included —
+  lands top-right. `test_toasts_land_top_right` pins it (`run_test(notifications=True)` —
+  headless runs mount no rack by default; the test imports `Toast` from Textual's private
+  `textual.widgets._toast` — it has no public export, so a major Textual bump needs a
+  look there).
 
