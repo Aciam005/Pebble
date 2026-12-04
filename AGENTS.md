@@ -20,7 +20,12 @@ Session pass: `/sessions` opens a picker of every session, grouped by working fo
 (the current one leads and is marked) — type filters by name, a pick in another folder
 moves the cwd there without relocating the current session — and the footer gained a
 context gauge: the last request's prompt tokens against a 500k peg, blue/amber/red by
-load. Prices land later.
+load. Prices land later. Skills pass: Anthropic-style folders in `user/skills/` (a
+`SKILL.md` with frontmatter, optional `scripts/` `references/` `assets/`) load at
+startup — each becomes `/skill:<folder>` in the palette, the system prompt lists only
+title/description/path so the model can load one itself by reading the file, and a
+prompt naming `/skill:<name>` (mid-text, command-with-args, or bare) appends the
+user's text plus the skill's content to the conversation and answers.
 
 
 ## Commands
@@ -41,6 +46,7 @@ uv run pytest    # run the tests
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
+| `src/pebble/skills.py` | Skills: `load_skills` scans `user/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
 | `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
 | `src/pebble/__init__.py` | Package marker only |
@@ -50,7 +56,8 @@ uv run pytest    # run the tests
 ## Tests and generated files (not part of the TUI)
 
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
-  behaviour (reply and reasoning reconstruct exactly, usage reaches the footer, escape aborts,
+  behaviour (reply and reasoning reconstruct exactly, usage reaches the footer —
+  per stream leg, not only at the agent loop's end, escape aborts,
   tool calls execute and feed back (the working bar re-picking its phrase between
   turns), validation failures reach the model without executing,
   sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
@@ -64,10 +71,16 @@ uv run pytest    # run the tests
   current session is a no-op, a streaming response refuses the switch), the footer's
   context bar (the last request's size, rendered region order, reset on `/new` and
   restore on resume), select-to-copy with its plain-click no-op, and toasts docking
-  top-right). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
+  top-right), and on the skills pass (the title/description/path index in the system
+  prompt and absent with no skills, a mid-text `/skill:<name>` token appending the
+  user's text then the skill's content before one response, the command-with-args and
+  bare forms with the args echoing like any prompt, an unknown skill a no-op, skills
+  absent from the replay, and the palette
+  listing + completing `/skill:` commands). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
   the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
   coercion/validation/execution, the session tree (including `usage_totals`,
-  `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), the context bar's fill and
+  `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), `load_skills`' frontmatter
+  parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
   unit-tested directly.
@@ -75,6 +88,8 @@ uv run pytest    # run the tests
 - `user/` — saved connections, per-model thinking-level picks, the last picked model, and
   the working bar's phrases (`connections.json`, `model_prefs.json`, `last_model.json`,
   `spinner_texts.json`; gitignored, created at startup),
+  `skills/` — one folder per skill (a `SKILL.md` plus optional scripts/references/assets;
+  the folder is created at startup, skills load from it then),
   and `sessions/` — one append-only JSONL file per session, organized by working directory.
   Tests point it at a tmp folder, so they never touch the network or the real session files.
 
@@ -142,9 +157,21 @@ uv run pytest    # run the tests
   glued at seams) and calls are emitted complete after the stream; every `tool_call` entry
   is always followed by its `tool_result`, even when validation or execution failed.
 - **The context is assembled per request**: system prompt + `AGENTS.md` (re-read from disk
-  every turn — the model may edit it mid-session) + the session path + tool schemas. Nothing
+  every turn — the model may edit it mid-session) + the skills index + the session path +
+  tool schemas. Nothing
   is cached between turns. `/context` displays this exact assembly by category, measured
   when it runs — read-only, no worker, Escape closes.
+- **Skills are data on disk; the record carries them**: `user/skills/<folder>/SKILL.md`
+  (Anthropic's format) loads once at startup (shortcut: no hot reload — restart picks up
+  new skills); a folder without a `SKILL.md`, a name with spaces, or a corrupt file is
+  skipped, never a boot crash. The system prompt shows only title/description/path — the
+  model loads one itself with the plain `read` tool (progressive disclosure into
+  `scripts/`/`references/` works the same way). A prompt naming `/skill:<name>` —
+  mid-text, as a command with args, or bare — appends the user's text first, then each
+  named skill's content as `skill` entries at the leaf, and starts one response; `skill`
+  entries map to user-role messages (a tool-role one has no assistant `tool_call` to
+  answer — servers reject that), skip the replay like tool history, and never reach the
+  system prompt. `test_skill_tokens_load_and_stream` pins the flow.
 - shortcut: no cap on tool-loop iterations — a runaway model loops until Escape; add a
   counter if it ever burns tokens in practice.
 - **Never name a widget/screen method after a Textual internal**: the compositor calls
@@ -197,7 +224,10 @@ uv run pytest    # run the tests
 - **The footer resumes from the session file**: every `usage` entry records `tokPerSec`
   alongside the token counts, `on_mount` restores `tokens_in`/`tokens_out`/`tok_s` via
   `Session.usage_totals()` (sums the file — fine while the tree has no branching UI),
-  and `/new` resets them. No other UI state persists across restarts.
+  and `/new` resets them. No other UI state persists across restarts. Live, the footer
+  re-renders after every stream leg (`refresh_status` in the loop, not only the
+  `finally`) — a multi-leg tool response updates tokens and the context gauge in real
+  time; `test_footer_updates_between_agent_legs` pins it.
 - **Releasing a mouse selection copies it**: Textual posts `TextSelected` on every mouse-up;
   the app handler copies `screen.get_selected_text()` and toasts "Copied to Clipboard!"
   for 2s — an empty selection (a plain click) is a no-op. shortcut: OSC 52 — plain

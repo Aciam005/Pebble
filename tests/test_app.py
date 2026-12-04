@@ -18,6 +18,7 @@ from pebble.screens import (
     SessionsModal,
 )
 from pebble.session import Session, all_sessions, session_context, sessions_dir
+from pebble.skills import load_skills
 from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from pebble.widgets import (
     Banner,
@@ -833,6 +834,192 @@ async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
         assert app.tokens_in == 0
         assert app.session.last_model() is not None  # the pick carries over
         assert app.session.last_model()["model"] == "gpt-oss:20b"
+
+
+# -- skills: the index, /skill: commands, inline tokens ----------------------
+
+
+def _write_skill(user_dir, name="pancakes", body="Flip the batter."):
+    """A minimal skill folder on disk — frontmatter plus instructions."""
+    folder = user_dir / "skills" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: Pancakes\ndescription: Flips breakfast.\n---\n{body}",
+        encoding="utf-8",
+    )
+    return folder / "SKILL.md"
+
+
+def test_load_skills_reads_the_frontmatter_and_skips_broken_folders(tmp_path):
+    _write_skill(tmp_path / "user")
+    plain = tmp_path / "user" / "skills" / "plain"
+    plain.mkdir()
+    (plain / "SKILL.md").write_text("No frontmatter here.", encoding="utf-8")
+    (tmp_path / "user" / "skills" / "no-skill").mkdir()  # no SKILL.md
+    broken = tmp_path / "user" / "skills" / "broken"
+    broken.mkdir()
+    (broken / "SKILL.md").write_bytes(b"\xff\xfe\x00")  # not UTF-8
+    spaced = tmp_path / "user" / "skills" / "has spaces"
+    spaced.mkdir()
+    (spaced / "SKILL.md").write_text("x", encoding="utf-8")
+
+    skills = {s["name"]: s for s in load_skills(tmp_path / "user")}
+    assert set(skills) == {"pancakes", "plain"}  # broken folders never block a boot
+    assert skills["pancakes"]["title"] == "Pancakes"
+    assert skills["pancakes"]["description"] == "Flips breakfast."
+    assert skills["pancakes"]["path"] == str(_write_skill(tmp_path / "user"))
+    assert skills["plain"]["title"] == "plain"  # no frontmatter: the folder names it
+    assert skills["plain"]["description"] == ""
+
+
+def test_skill_entries_map_to_user_messages():
+    entries = [
+        {"type": "session", "id": "a", "parentId": None},
+        {"type": "user", "id": "b", "parentId": "a", "content": "make pancakes"},
+        {"type": "skill", "id": "c", "parentId": "b", "name": "pancakes", "content": "Flip it."},
+        {"type": "assistant", "id": "d", "parentId": "c", "content": "Flipping."},
+    ]
+    # a user role, not tool: a tool-role message would have no assistant
+    # tool_call to answer — servers reject that
+    assert session_context(entries, "d") == [
+        {"role": "user", "content": "make pancakes"},
+        {"role": "user", "content": "[skill: pancakes]\nFlip it."},
+        {"role": "assistant", "content": "Flipping."},
+    ]
+
+
+async def test_skills_list_in_the_system_prompt(tmp_path):
+    path = _write_skill(tmp_path / "user", body="# Make pancakes\nFlip the batter.")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert (tmp_path / "user" / "skills").is_dir()  # created on first launch
+        system = app.system_message()["content"]
+        assert "- Pancakes: Flips breakfast." in system
+        assert str(path.resolve()) in system  # the path survives /cd
+        assert "Flip the batter." not in system  # only title/description/path — content loads on demand
+
+    app = PebbleApp(user_dir=tmp_path / "empty")  # no skills: no section at all
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "Skills available" not in app.system_message()["content"]
+
+
+async def test_skill_tokens_load_and_stream(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # both boots land in the same session folder
+    _write_skill(tmp_path / "user")
+    sent: list[list[dict]] = []  # the messages each request carried
+
+    def fake_stream(conn, model, messages, effort=None, stop=None, tools=None):
+        sent.append(messages)
+        return iter(
+            [
+                ("content", "Flipping."),
+                ("usage", {"prompt_tokens": 5, "completion_tokens": 2}),
+            ]
+        )
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake_stream)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+
+        # a prompt naming a skill mid-text: the user's message, then the
+        # skill's content appended at the leaf, then one response
+        editor.load_text("I want /skill:pancakes make pancakes")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        messages = app.session.build_context()
+        assert messages[0] == {"role": "user", "content": "I want /skill:pancakes make pancakes"}
+        assert messages[1]["content"].startswith("[skill: pancakes]\n")
+        assert sent[-1][1] == messages[0] and sent[-1][2] == messages[1]
+        (call,) = app.query(ToolCall)  # the collapsed skill row beside the prompt
+        assert "skill:pancakes" in call.title
+
+        # the command form: the args are the prompt, the skill appended after
+        editor.load_text("/skill:pancakes flip them well")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        messages = app.session.build_context()
+        assert messages[-3] == {"role": "user", "content": "flip them well"}
+        assert messages[-2]["content"].startswith("[skill: pancakes]\n")
+        assert messages[-1] == {"role": "assistant", "content": "Flipping."}
+        assert any(  # the prompt echoes — the UI shows what the record holds
+            "flip them well" in str(c.content) for c in app.query(UserMessage)
+        )
+
+        # the bare command: the skill alone is the turn
+        editor.load_text("/skill:pancakes")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        messages = app.session.build_context()
+        assert messages[-2]["content"].startswith("[skill: pancakes]\n")
+        assert messages[-1] == {"role": "assistant", "content": "Flipping."}
+
+        # an unknown skill with no args: a toast, nothing new reaches the model
+        editor.load_text("/skill:nope")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.session.build_context() == messages  # the record didn't move
+        assert len(sent) == 3
+
+    # a restart resumes the file: skill history stays in the record, not the transcript
+    app2 = PebbleApp(user_dir=tmp_path / "user")
+    async with app2.run_test() as pilot2:
+        await pilot2.pause()
+        assert app2.session.path == app.session.path  # resumed, not fresh
+        rendered = "\n".join(str(c.content) for c in app2.query("#transcript Static"))
+        assert "make pancakes" in rendered  # the prompts re-appear
+        assert "Flip the batter." not in rendered  # the skill's content never does
+
+
+async def test_footer_updates_between_agent_legs(tmp_path, monkeypatch):
+    # the footer must show each leg's usage as it lands, not only at the end
+    seen = {}
+    status = None  # set once the app mounts; read from the tool thread below
+
+    def fake_execute(name, args, cwd):
+        seen["stats"] = status.last_stats  # the footer between leg 1 and leg 2
+        return "ok"
+
+    monkeypatch.setattr("pebble.app.execute", fake_execute)
+    legs: list[list[dict]] = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        legs.append(messages)
+        if len(legs) == 1:
+            yield ("tool_call", {"id": "call_1", "name": "bash", "arguments": '{"command": "ls"}'})
+            yield ("usage", {"prompt_tokens": 7, "completion_tokens": 3})
+        else:
+            yield ("content", "done")
+            yield ("usage", {"prompt_tokens": 11, "completion_tokens": 2})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        status = app.query_one("#status", StatusBar)
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert "↑[b]7[/]" in seen["stats"]  # leg 1's tokens, before leg 2 ran
+        assert "↑[b]18[/]" in status.last_stats  # both legs once the loop ends
+
+
+async def test_palette_lists_and_completes_skill_commands(tmp_path):
+    _write_skill(tmp_path / "user")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        assert app._commands["/skill:pancakes"] == "Flips breakfast."
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/skill:p")
+        await pilot.pause()  # the Changed event renders the palette
+        assert app._palette_names == ["/skill:pancakes"]
+        await pilot.press("tab")
+        assert editor.text == "/skill:pancakes"  # completed with the row
 
 
 # -- quality of life: palette keys, /cd, remembered model, models search ----
