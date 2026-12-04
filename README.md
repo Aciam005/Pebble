@@ -12,7 +12,9 @@ real, their results feeding back into the stream. Sessions are append-only JSONL
 `/cd` moves the working directory (the current session moves with it), and `/sessions`
 resumes any past session from a menu grouped by working folder (the current one first).
 `/thinking` picks
-the level from a menu, `/context` shows what the model sees. While the model works, a
+the level from a menu, `/context` shows what the model sees. Skills — folders in
+`user/skills/` — become `/skill:<name>` commands, and the model can load them itself
+from the system prompt's index. While the model works, a
 spinning-diamond bar (a random phrase from `user/spinner_texts.json`) runs above the
 editor, and drag-selecting text copies it on release.
 
@@ -45,9 +47,10 @@ uv run pebble
 | `/connect` | pick a provider profile (Ollama prefills `https://ollama.com/v1`), enter URL + key, save the connection |
 | `/models` | gather models from every connection and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
 | `/thinking` | pick the model's thinking level from the same menu the `/models` choice shows — the API's levels, or none/medium/high when unknown |
-| `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, session, tools — sizes, counts, a share bar |
+| `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, skills, session, tools — sizes, counts, a share bar |
 | `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (a session's first prompt); picking one from another folder changes the working directory to match it |
 | `/cd` | change the working directory (relative or absolute); tools, `AGENTS.md`, and the current session follow it |
+| `/skill:<name>` | load a skill from `user/skills/` — bare, with a prompt (`/skill:pancakes make pancakes`), or named mid-prompt (`I want /skill:pancakes make pancakes`); the skill's instructions join the conversation, then the model answers |
 
 Connections are stored in `user/` in the project path — created at startup, gitignored —
 with `reasoning_effort` saved as `high`; a remembered per-model pick overrides it per
@@ -80,6 +83,23 @@ feedback the model retries from, never a crash. `bash` runs PowerShell on Window
 `/bin/sh` elsewhere; every execution lands in the transcript as a collapsible row
 (Ctrl+O). Each turn's context is the system prompt + the project's `AGENTS.md` +
 the session's root-to-leaf path.
+
+## Skills
+
+Drop a skill folder in `user/skills/` — the folder is created on first launch —
+Anthropic's skill format: a `SKILL.md` with `name`/`description` frontmatter and the
+instructions in its body, plus optional `scripts/`, `references/`, `assets/` folders.
+Skills load at startup and each becomes a `/skill:<name>` command in the palette
+(the folder name is the name).
+
+The system prompt tells the model only each skill's title, description and path — it
+loads one itself, by reading the file, whenever a task matches (and keeps reading into
+`scripts/`/`references/` as the skill directs). Naming a skill in your prompt appends
+the instructions to the conversation directly: `I want /skill:pancakes make pancakes`
+sends your text, then the skill's content, then the model answers;
+`/skill:pancakes` alone loads it; `/skill:pancakes make pancakes` treats the args as
+the prompt. shortcut: skills are read at startup — add one mid-session and restart to
+pick it up.
 
 ## Sessions
 

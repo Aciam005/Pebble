@@ -43,7 +43,10 @@ def connections_path(user_dir: Path) -> Path:
 
 
 def ensure_user_dir(user_dir: Path) -> None:
+    """user/ on first launch, plus its skills/ folder — an empty, discoverable
+    place to drop skills into."""
     user_dir.mkdir(parents=True, exist_ok=True)
+    (user_dir / "skills").mkdir(exist_ok=True)
 
 
 def load_connections(user_dir: Path) -> list[dict]:

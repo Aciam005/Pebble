@@ -5,7 +5,8 @@ prompts stream replies from POST {base}/chat/completions — reasoning live in
 a thinking block, the answer in markdown, token usage in the footer. Tool
 calls (read / write / edit / bash) execute for real and their results feed
 back into the stream; sessions are append-only JSONL trees in user/sessions,
-resumed on launch.
+resumed on launch. Skills — folders in user/skills — become /skill:<name>
+commands; a prompt naming one appends its SKILL.md to the conversation.
 """
 
 from __future__ import annotations
@@ -46,7 +47,8 @@ from .screens import (
     ReasoningModal,
     SessionsModal,
 )
-from .session import Session, all_sessions, load_latest
+from .session import Session, all_sessions, load_latest, path_entries
+from .skills import SKILL_TOKEN, load_skills, skills_prompt
 from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
     THINKING_LEVELS,
@@ -95,6 +97,8 @@ class PebbleApp(App[None]):
         self.user_dir = user_dir or Path.cwd() / "user"
         self.connections: list[dict] = []
         self._spinner_texts: list[str] = []  # loaded in on_mount (seeds user/spinner_texts.json)
+        self.skills: list[dict] = []  # user/skills folders, loaded in on_mount — startup only
+        self._commands = dict(COMMANDS)  # static + /skill:<name>, merged in on_mount
         self.session: Session | None = None  # created in on_mount (resume or fresh)
         self.tokens_in = 0  # session totals since /new
         self.tokens_out = 0
@@ -121,6 +125,10 @@ class PebbleApp(App[None]):
             self.user_dir, Path.cwd()
         )
         self._spinner_texts = load_spinner_texts(self.user_dir)
+        self.skills = load_skills(self.user_dir)
+        self._commands = COMMANDS | {
+            f"/skill:{s['name']}": s["description"] for s in self.skills
+        }
         # the footer resumes from the file: usage lines carry the totals
         self.tokens_in, self.tokens_out, self.tok_s = self.session.usage_totals()
         self.ctx_tokens = self.session.last_prompt_tokens()
@@ -152,14 +160,15 @@ class PebbleApp(App[None]):
 
     async def _replay(self) -> None:
         """Resume legibility: prompts and replies from the root-to-leaf path
-        re-appear as plain widgets; reasoning and tool history stay in the file."""
+        re-appear as plain widgets; reasoning, tool and skill history stay
+        in the file."""
         if self.session is None:
             return
-        for message in self.session.build_context():
-            if message["role"] == "user":
-                await self.say(UserMessage(message["content"]))
-            elif message["role"] == "assistant" and message.get("content"):
-                await self.say(Markdown(message["content"]))
+        for entry in path_entries(self.session.entries, self.session.leaf):
+            if entry["type"] == "user":
+                await self.say(UserMessage(entry["content"]))
+            elif entry["type"] == "assistant" and entry.get("content"):
+                await self.say(Markdown(entry["content"]))
 
     # -- transcript -------------------------------------------------------
 
@@ -197,7 +206,15 @@ class PebbleApp(App[None]):
             self.notify("no model — run /models first", severity="error")
             return
         await self.say(UserMessage(text))
-        self.start_response(text)
+        names = list(dict.fromkeys(SKILL_TOKEN.findall(text)))
+        if not names:
+            self.start_response(text)
+            return
+        # the prompt names skills: the user's text first, then each skill's
+        # content appended at the leaf, then one response
+        self.session.append("user", content=text)
+        await self._invoke_skills(names)
+        self.start_response(None)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         self.refresh_palette(event.text_area.text)
@@ -206,8 +223,8 @@ class PebbleApp(App[None]):
         """Show the command palette while the editor holds a bare '/command'."""
         palette = self.query_one("#palette", OptionList)
         if text.startswith("/") and " " not in text and "\n" not in text:
-            self._palette_names = [c for c in COMMANDS if c.startswith(text)]
-            options = [f"{name:<10} {COMMANDS[name]}" for name in self._palette_names]
+            self._palette_names = [c for c in self._commands if c.startswith(text)]
+            options = [f"{name:<10} {self._commands[name]}" for name in self._palette_names]
             options += ["(no match)"] if not self._palette_names else []
             palette.clear_options().add_options(options)
             palette.highlighted = 0 if self._palette_names else None
@@ -290,6 +307,11 @@ class PebbleApp(App[None]):
             self.session.move(self.user_dir, path)
             self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
             self.notify(f"cwd → {plain(str(path))}")
+        elif name.startswith("/skill:"):
+            if not (self.model and self.model_conn):
+                self.notify("no model — run /models first", severity="error")
+                return
+            await self._run_skill_command(text)
         elif name == "/help":
             self.notify(
                 "enter send · shift+enter newline · ctrl+o tools · ctrl+t thinking "
@@ -298,6 +320,37 @@ class PebbleApp(App[None]):
         else:
             self.notify(f"unknown command: {plain(name)}", severity="error")
         self.refresh_status()
+
+    async def _run_skill_command(self, text: str) -> None:
+        """/skill:<name> [prompt]: the bare command loads the skill alone;
+        with args the prompt lands first and the skill's content is
+        appended after it — one response either way."""
+        name = text.split()[0][len("/skill:"):]
+        rest = text[len(text.split()[0]):].strip()
+        if not name:
+            self.notify("usage: /skill:<name> [prompt]", severity="error")
+            return
+        if rest:
+            await self.say(UserMessage(rest))  # the prompt shows like any other
+            self.session.append("user", content=rest)
+        loaded = await self._invoke_skills([name])
+        if not loaded and not rest:
+            return  # an unknown skill with no prompt: nothing new to send
+        self.start_response(None)
+
+    async def _invoke_skills(self, names: list[str]) -> list[dict]:
+        """Append each named skill's SKILL.md at the leaf and echo it as a
+        collapsed row; an unknown name toasts and appends nothing."""
+        loaded: list[dict] = []
+        for name in names:
+            skill = next((s for s in self.skills if s["name"] == name), None)
+            if skill is None:
+                self.notify(f"no skill: {plain(name)}", severity="error")
+                continue
+            self.session.append("skill", name=skill["name"], content=skill["content"])
+            await self.say(ToolCall(f"skill:{skill['name']}", "", skill["content"], 0.0))
+            loaded.append(skill)
+        return loaded
 
     # -- connect / model menus ---------------------------------------------
 
@@ -422,8 +475,12 @@ class PebbleApp(App[None]):
 
     # -- chat loop ---------------------------------------------------------
 
-    def start_response(self, prompt: str) -> None:
-        self.session.append("user", content=prompt)
+    def start_response(self, prompt: str | None) -> None:
+        """A prompt is appended as the turn's user entry; None = the leaf
+        already holds the new input (a skill's content, with the user's
+        text before it)."""
+        if prompt is not None:
+            self.session.append("user", content=prompt)
         if self._stop is not None:
             self._stop.set()  # a replaced response stops reading its old stream
         self._stop = threading.Event()
@@ -434,11 +491,15 @@ class PebbleApp(App[None]):
 
     def system_message(self) -> dict:
         """The system prompt plus the project's AGENTS.md, re-read each turn —
-        the model may edit it mid-session."""
+        the model may edit it mid-session — plus the skills index: only
+        title, description and path, so the model decides to load one."""
         text = SYSTEM_PROMPT
         agents = Path.cwd() / "AGENTS.md"
         if agents.exists():
             text += "\n\n" + agents.read_text(encoding="utf-8")
+        section = skills_prompt(self.skills)
+        if section:
+            text += "\n\n" + section
         return {"role": "system", "content": text}
 
     def _context_rows(self) -> list[str]:
@@ -465,13 +526,23 @@ class PebbleApp(App[None]):
                 else "not found in the working directory",
                 len(agents_text),
             ),
+        ]
+        if self.skills:
+            cats.append(
+                (
+                    "skills",
+                    " · ".join(s["name"] for s in self.skills),
+                    len(skills_prompt(self.skills)),
+                )
+            )
+        cats.append(
             (
                 "session",
                 " · ".join([f"{len(roles)} message{'s' if len(roles) != 1 else ''}"] + counts),
                 session_chars,
-            ),
-            ("tools", " · ".join(t["name"] for t in TOOLS), len(json.dumps(TOOLS))),
-        ]
+            )
+        )
+        cats.append(("tools", " · ".join(t["name"] for t in TOOLS), len(json.dumps(TOOLS))))
         total = sum(chars for _, _, chars in cats)
         rows: list[str] = []
         for name, note, chars in cats:
@@ -533,6 +604,7 @@ class PebbleApp(App[None]):
                     thinking = None
                 self._record_usage(usage, gen_start)
                 usage, gen_start = None, None
+                self.refresh_status()  # the footer follows each leg, not only the loop's end
                 if not calls:
                     break
                 # this turn ended in tool calls — the next leg is a new turn,

@@ -7,7 +7,8 @@ the full record; buildContext() walks the current leaf back to the root and
 that path — not the file — is what the model sees.
 
 Entry types recorded now: session (metadata), user, assistant, tool_call,
-tool_result, model / thinking (switches, record-only), usage, cd (a /cd
+tool_result, skill (a loaded skill's instructions — they DO reach the
+context), model / thinking (switches, record-only), usage, cd (a /cd
 relocation, record-only). Reserved for later phases: label, compaction,
 extension.
 """
@@ -152,11 +153,8 @@ def all_sessions(user_dir: Path) -> list[tuple[str, list[Session]]]:
     return sorted(groups.items(), key=lambda kv: kv[1][0].path.name, reverse=True)
 
 
-def session_context(entries: list[dict], leaf: str | None) -> list[dict]:
-    """Walk leaf → root, reverse, map to OpenAI messages: tool_call entries
-    group into the assistant message that made them, tool_result entries
-    become role:'tool' replies. Everything record-only stays in the file,
-    not the context."""
+def path_entries(entries: list[dict], leaf: str | None) -> list[dict]:
+    """The root-to-leaf entry path — the record's current branch."""
     by_id = {e["id"]: e for e in entries}
     path: list[dict] = []
     node = leaf
@@ -164,12 +162,30 @@ def session_context(entries: list[dict], leaf: str | None) -> list[dict]:
         path.append(by_id[node])
         node = by_id[node]["parentId"]
     path.reverse()
+    return path
+
+
+def session_context(entries: list[dict], leaf: str | None) -> list[dict]:
+    """Walk leaf → root, reverse, map to OpenAI messages: tool_call entries
+    group into the assistant message that made them, tool_result entries
+    become role:'tool' replies, skill entries become user-role messages (a
+    tool-role one would have no assistant tool_call to answer — servers
+    reject that). Everything record-only stays in the file, not the
+    context."""
     messages: list[dict] = []
     assistant: dict | None = None
-    for entry in path:
+    for entry in path_entries(entries, leaf):
         kind = entry["type"]
         if kind == "user":
             messages.append({"role": "user", "content": entry["content"]})
+            assistant = None
+        elif kind == "skill":
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"[skill: {entry['name']}]\n{entry['content']}",
+                }
+            )
             assistant = None
         elif kind == "assistant":
             assistant = {"role": "assistant", "content": entry.get("content") or None}
