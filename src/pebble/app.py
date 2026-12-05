@@ -129,9 +129,6 @@ class PebbleApp(App[None]):
         self._commands = COMMANDS | {
             f"/skill:{s['name']}": s["description"] for s in self.skills
         }
-        # the footer resumes from the file: usage lines carry the totals
-        self.tokens_in, self.tokens_out, self.tok_s = self.session.usage_totals()
-        self.ctx_tokens = self.session.last_prompt_tokens()
         self.query_one("#palette", OptionList).display = False
         await self._resume_session(self.session)
         self.query_one("#prompt").focus()
@@ -372,14 +369,14 @@ class PebbleApp(App[None]):
         return loaded
 
     # -- connect / model menus ---------------------------------------------
+    # Modal flows run as workers (push_screen_wait requires one) and refocus
+    # #prompt on normal return — never in a finally block, because
+    # CancelledError on app quit unwinds when the DOM may already be gone.
 
     async def _connect_flow(self) -> None:
         """Worker: provider menu → credentials form → save. Escape at any step aborts."""
-        try:
-            provider = await self.push_screen_wait(ProviderModal())
-            creds = None if provider is None else await self.push_screen_wait(ConnectModal(provider))
-        except asyncio.CancelledError:
-            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        provider = await self.push_screen_wait(ProviderModal())
+        creds = None if provider is None else await self.push_screen_wait(ConnectModal(provider))
         if creds is not None:
             self.connections = save_connection(self.user_dir, **creds)
             self.notify(f"connected: {plain(self.connections[-1]['name'])}")
@@ -387,10 +384,7 @@ class PebbleApp(App[None]):
 
     async def _models_flow(self) -> None:
         """Worker: pick one of the models gathered from every connection."""
-        try:
-            result = await self.push_screen_wait(ModelsModal(self.connections))
-        except asyncio.CancelledError:
-            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        result = await self.push_screen_wait(ModelsModal(self.connections))
         if result is not None:
             model, conn = result
             self.model = model
@@ -399,31 +393,38 @@ class PebbleApp(App[None]):
             self.session.append("model", model=model, connection=conn["api_url"])
             save_last_model(self.user_dir, conn["api_url"], model)
             self.notify(f"model → {plain(model)} ({plain(conn['name'])})")
-            if PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
-                await self._reasoning_flow(model, conn)
+            levels = await self._resolve_model_levels(model, conn)
+            if levels:
+                await self._pick_reasoning_level(model, conn, levels)
             self.refresh_status()
         self.query_one("#prompt", PromptInput).focus()
 
-    async def _reasoning_flow(self, model: str, conn: dict) -> None:
-        """Ask the profile's API which thinking levels this model supports, let the
-        user pick one, remember it per model. No metadata or a failed fetch: the
-        model pick stands, no menu."""
-        self.model_levels = None
+    async def _resolve_model_levels(self, model: str, conn: dict) -> dict | None:
+        """Cached /api/show thinking metadata for (model, conn), fetched once
+        when the profile supports /api/show; None when unsupported or unreachable."""
+        if self.model_levels:
+            return self.model_levels
+        if not PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
+            return None
         try:
             levels = await asyncio.to_thread(fetch_reasoning_levels, conn, model)
         except (OSError, ValueError):  # unreachable / bad JSON — fetch_models' error set
-            return
-        if not levels:
-            return
-        self.model_levels = levels  # Shift+Tab cycles these even without a menu pick
+            return None
+        if levels:
+            self.model_levels = levels  # a later /thinking skips the fetch
+        return levels or None
+
+    async def _pick_reasoning_level(
+        self, model: str, conn: dict, levels: dict
+    ) -> object | None:
+        """Open the thinking-levels menu for (model, conn) and persist a pick
+        per model; Escape returns None without saving."""
         current = load_model_reasoning(self.user_dir, conn["api_url"], model)
-        try:
-            pick = await self.push_screen_wait(ReasoningModal(model, levels, current))
-        except asyncio.CancelledError:
-            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        pick = await self.push_screen_wait(ReasoningModal(model, levels, current))
         if pick is not None:
             save_model_reasoning(self.user_dir, conn["api_url"], model, pick)
             self.notify(f"thinking → {level_name(pick)} for {plain(model)}")
+        return pick
 
     async def _thinking_flow(self) -> None:
         """Worker: /thinking — the same menu the /models pick shows. Levels are
@@ -431,36 +432,19 @@ class PebbleApp(App[None]):
         unknown and the profile has an endpoint), else the generic
         none/medium/high; Enter remembers the pick, Escape keeps the current."""
         model, conn = self.model, self.model_conn
-        levels = self.model_levels
-        if not levels and PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
-            try:
-                levels = await asyncio.to_thread(fetch_reasoning_levels, conn, model)
-            except (OSError, ValueError):  # unreachable / bad JSON — the generic set
-                levels = None
-            if levels:
-                self.model_levels = levels  # a second /thinking skips the fetch
-        levels = levels or {"values": THINKING_LEVELS}
-        current = load_model_reasoning(self.user_dir, conn["api_url"], model)
-        try:
-            pick = await self.push_screen_wait(ReasoningModal(model, levels, current))
-        except asyncio.CancelledError:
-            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        levels = await self._resolve_model_levels(model, conn) or {"values": THINKING_LEVELS}
+        pick = await self._pick_reasoning_level(model, conn, levels)
         if pick is not None:
-            save_model_reasoning(self.user_dir, conn["api_url"], model, pick)
             self.session.append("thinking", level=pick)
-            self.notify(f"thinking → {level_name(pick)} for {plain(model)}")
             self.apply_thinking_level()
         self.query_one("#prompt", PromptInput).focus()
 
     async def _sessions_flow(self) -> None:
         """Worker: pick any past session — the current folder's group
         always leads the menu."""
-        try:
-            pick = await self.push_screen_wait(
-                SessionsModal(all_sessions(self.user_dir), self.session)
-            )
-        except asyncio.CancelledError:
-            raise  # app is quitting: the DOM may already be gone — nothing to refocus
+        pick = await self.push_screen_wait(
+            SessionsModal(all_sessions(self.user_dir), self.session)
+        )
         if pick is not None:
             await self._switch_session(pick)
         self.query_one("#prompt", PromptInput).focus()
