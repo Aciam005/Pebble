@@ -8,11 +8,28 @@ retries from, never a crash.
 
 from __future__ import annotations
 
+import difflib
+import os
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
-SYSTEM_PROMPT = """You are an expert coding assistant. You help users with coding tasks by reading files, executing commands, editing code, and writing new files.
+if sys.platform == "win32":
+    _SHELL_NOTE = (
+        "- The bash tool runs PowerShell: use Get-ChildItem, Select-String and "
+        "Get-Content for listing, searching and reading files"
+    )
+else:
+    _SHELL_NOTE = (
+        "- The bash tool runs POSIX sh: use ls, grep, find and cat for listing, "
+        "searching and reading files"
+    )
+
+SYSTEM_PROMPT = f"""You are an expert coding assistant. You help users with coding tasks by reading files, executing commands, editing code, and writing new files.
 
 Available tools:
 - read: Read file contents
@@ -21,7 +38,7 @@ Available tools:
 - write: Create or overwrite files
 
 Guidelines:
-- Use PowerShell for file operations like listing, searching, and finding files
+{_SHELL_NOTE}
 - Use read to examine files before editing
 - Use edit for precise changes (old text must match exactly)
 - Use write only for new files or complete rewrites
@@ -177,19 +194,24 @@ def _type_name(value: object) -> str:
     }.get(type(value), type(value).__name__)
 
 
-def execute(name: str, args: dict, cwd: Path) -> str:
-    """Run one validated tool call — the result text either way: an error is
-    content the model reads and retries from, never an exception."""
+def execute(
+    name: str, args: dict, cwd: Path, stop: threading.Event | None = None
+) -> tuple[str, str | None]:
+    """Run one validated tool call — (result text, unified diff or None) either
+    way: an error is content the model reads and retries from, never an
+    exception. The diff is a UI artifact for the ToolCall card; only the terse
+    message reaches the model and the session. `stop` is the response's abort
+    event — bash polls it and dies the moment Escape sets it."""
     if name == "bash":
-        return _bash(args["command"], args.get("timeout"), cwd)
+        return _bash(args["command"], args.get("timeout"), cwd, stop), None
     path = _resolve(args["path"], cwd)
     if name == "read":
-        return _read(path, args.get("offset"), args.get("limit"))
+        return _read(path, args.get("offset"), args.get("limit")), None
     if name == "write":
         return _write(path, args["content"])
     if name == "edit":
         return _edit(path, args["edits"])
-    return f"unknown tool: {name}"
+    return f"unknown tool: {name}", None
 
 
 def _resolve(path: str, cwd: Path) -> Path:
@@ -218,39 +240,117 @@ def _read(path: Path, offset: object, limit: object) -> str:
     return body
 
 
-def _write(path: Path, content: str) -> str:
+def _read_or_empty(path: Path) -> str:
+    """Pre-write file content, or '' when new / unreadable — the diff's old side."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        return ""
+
+
+def _unified(path: Path, old: str, new: str) -> str | None:
+    """The unified diff a ToolCall card reveals on Ctrl+O — None when the
+    content didn't change."""
+    return (
+        "\n".join(
+            difflib.unified_diff(
+                old.splitlines(),
+                new.splitlines(),
+                fromfile=str(path),
+                tofile=str(path),
+                lineterm="",
+            )
+        )
+        or None
+    )
+
+
+def _write(path: Path, content: str) -> tuple[str, str | None]:
+    old = _read_or_empty(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     except OSError as err:
-        return f"path: {err.strerror or err}"
+        return f"path: {err.strerror or err}", None
     lines = len(content.splitlines())
-    return f"wrote {path} ({lines} line{'s' if lines != 1 else ''})"
+    return (
+        f"wrote {path} ({lines} line{'s' if lines != 1 else ''})",
+        _unified(path, old, content),
+    )
 
 
-def _edit(path: Path, edits: list) -> str:
+def _edit(path: Path, edits: list) -> tuple[str, str | None]:
     try:
-        text = path.read_text(encoding="utf-8")
+        original = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return f"path: file not found: {path}"
+        return f"path: file not found: {path}", None
     except (UnicodeDecodeError, OSError) as err:
-        return f"path: {getattr(err, 'strerror', None) or err}"
+        return f"path: {getattr(err, 'strerror', None) or err}", None
+    text = original
     for i, one in enumerate(edits):
         old = one.get("oldText") or ""
         hits = text.count(old)
         if hits == 0:
-            return f"edits[{i}].oldText: not found in {path}"
+            return f"edits[{i}].oldText: not found in {path}", None
         if hits > 1:
-            return f"edits[{i}].oldText: matches {hits} locations, must be unique"
+            return f"edits[{i}].oldText: matches {hits} locations, must be unique", None
         text = text.replace(old, one.get("newText", ""), 1)
     try:
         path.write_text(text, encoding="utf-8")
     except OSError as err:
-        return f"path: {err.strerror or err}"
-    return f"edited {path} ({len(edits)} edit{'s' if len(edits) != 1 else ''})"
+        return f"path: {err.strerror or err}", None
+    return (
+        f"edited {path} ({len(edits)} edit{'s' if len(edits) != 1 else ''})",
+        _unified(path, original, text),
+    )
 
 
-def _bash(command: str, timeout: object, cwd: Path) -> str:
+BASH_INLINE_LINES = 200  # the inline tail — failures land at the end of output
+BASH_INLINE_BYTES = 32_768  # the byte backstop — one huge line can carry megabytes
+
+
+def _cap(out: str) -> str:
+    """A bounded tool result: short output verbatim; anything bigger keeps only
+    the last lines inline and spools the full text to a temp file — the note
+    tells the model to read it back with offset/limit, so one verbose command
+    must not eat the context window."""
+    lines = out.splitlines()
+    if len(lines) <= BASH_INLINE_LINES and len(out) <= BASH_INLINE_BYTES:
+        return out.strip() or "(no output)"
+    # shortcut: spools are never deleted by Pebble — OS temp cleaning owns them
+    with tempfile.NamedTemporaryFile(
+        "w", prefix="pebble-bash-", suffix=".log", delete=False, encoding="utf-8"
+    ) as file:
+        file.write(out)
+        spool = file.name
+    tail = lines[-BASH_INLINE_LINES:]
+    text = "\n".join(tail)
+    if len(text) > BASH_INLINE_BYTES:
+        text = "…" + text[-BASH_INLINE_BYTES:]
+    return (
+        f"(showing last {len(tail)} of {len(lines)} lines — full output in {spool}; "
+        f"read it with the read tool's offset/limit)\n{text}"
+    )
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """The shell AND its children — 'powershell -Command \"uv run pytest\"'
+    must not leave pytest holding the terminal. shortcut: POSIX children that
+    setsid themselves escape killpg — the shell itself always dies."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _bash(
+    command: str, timeout: object, cwd: Path, stop: threading.Event | None = None
+) -> str:
     # shortcut: 120s default — the schema promises none, but a hung command
     # would hang the agent loop; raise the default if commands run longer
     seconds = int(timeout or 120)
@@ -260,12 +360,32 @@ def _bash(command: str, timeout: object, cwd: Path) -> str:
         else ["/bin/sh", "-c", command]
     )
     try:
-        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=seconds)
-    except subprocess.TimeoutExpired:
-        return f"timed out after {seconds}s"
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            # own process group → killpg reaps the whole tree, like taskkill /T
+            **({"start_new_session": True} if sys.platform != "win32" else {}),
+        )
     except OSError as err:
         return f"bash: {err.strerror or err}"
-    out = (proc.stdout or "") + (f"\n{proc.stderr}" if proc.stderr else "")
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.1)
+            break
+        except subprocess.TimeoutExpired:
+            if stop is not None and stop.is_set():
+                _kill_tree(proc)
+                proc.communicate()  # reap and drain — the result is discarded anyway
+                return "(stopped by user)"
+            if time.monotonic() > deadline:
+                _kill_tree(proc)
+                proc.communicate()
+                return f"timed out after {seconds}s"
+    out = (out or "") + (f"\n{err}" if err else "")
     if proc.returncode != 0:
         out += f"\nexit code {proc.returncode}"
-    return out.strip() or "(no output)"
+    return _cap(out)
