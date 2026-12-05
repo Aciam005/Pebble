@@ -29,7 +29,11 @@ user's text plus the skill's content to the conversation and answers. Home pass:
 moved into one global home, `~/.pebble` (like `~/.claude` — connections, skills, sessions
 follow you into every folder), and `pb` joins `pebble` as an entry point —
 `uv tool install --editable .` puts the TUI on PATH, so `pb` in any folder launches there
-and resumes that folder's newest session.
+and resumes that folder's newest session. Tool pass: edit/write results carry a unified
+diff revealed tinted on the Ctrl+O card, the working bar names the running call live
+(`◆ bash · uv run pytest`), `bash` caps its output (last 200 lines / 32 KB, the full text
+spooled to a temp file the model reads back) and dies within a tick of Escape, and the
+system prompt names the real shell per platform.
 
 
 ## Commands
@@ -45,14 +49,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json`, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
-| `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `bash` runs PowerShell on win32, `/bin/sh` elsewhere |
+| `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
 | `src/pebble/__init__.py` | Package marker only |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps |
@@ -63,8 +67,9 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 - `tests/test_app.py` — headless Pilot tests. They drive the app and assert on *fake-stream*
   behaviour (reply and reasoning reconstruct exactly, usage reaches the footer —
   per stream leg, not only at the agent loop's end, escape aborts,
-  tool calls execute and feed back (the working bar re-picking its phrase between
-  turns), validation failures reach the model without executing,
+  tool calls execute and feed back (the bar naming the running call live, a fresh
+  phrase resuming after the tools, the write's diff tinted on the card), validation
+  failures reach the model without executing,
   sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
   `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
   returns on a fresh boot and `/new`, the `/models` search filters as you type, the
@@ -83,11 +88,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   absent from the replay, and the palette
   listing + completing `/skill:` commands). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
   the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
-  coercion/validation/execution, the session tree (including `usage_totals`,
+  coercion/validation/execution (`execute`'s `(result, diff)` return with the edit/write
+  diffs, `_cap`'s last-200/32 KB + spool, `_bash`'s stop-event kill, the platform-named
+  `SYSTEM_PROMPT`), the session tree (including `usage_totals`,
   `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), `load_skills`' frontmatter
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
-  escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title) are
+  escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title, the
+  tinted diff card) are
   unit-tested directly. The SSE layer is unit-tested against a faked `urlopen` (no
   monkeypatched `stream_chat`): `stream_chat` itself — both reasoning spellings,
   usage/`[DONE]`/keepalive lines, tool-call fragments accumulated per index with
@@ -173,6 +181,33 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   fragments concatenate raw (same rule as content deltas — reshaping is how words once
   glued at seams) and calls are emitted complete after the stream; every `tool_call` entry
   is always followed by its `tool_result`, even when validation or execution failed.
+- **Tool diffs are for the human, not the model**: `execute` returns `(result, diff)` and
+  only the terse result reaches the session and the `tool` role — echoing a diff back
+  would double the turn (a whole new file's content, again). The diff is
+  `difflib.unified_diff` of pre-write vs post-write content (old side read before the
+  write; `None` when nothing changed), rendered tinted on the Ctrl+O card (+green / −red
+  / `@@`+headers gray, every line through `plain()` first — the markup rule holds for
+  diffs too). It is never recorded in the session file: replay rebuilds no tool cards, so
+  nothing would read it back. `test_toolcall_card_tints_the_diff` and the execute test
+  pin it.
+- **`bash` output is capped and spooled**: past 200 lines or ~32 KB the tool result keeps
+  only the last 200 lines (the tail — failures land at the end), under a note naming the
+  temp file holding the full output and telling the model to `read` it back with
+  offset/limit — one verbose command must not eat the context window.
+  shortcut: the byte cap counts chars, not UTF-8 bytes; spool files are never deleted by
+  Pebble — OS temp cleaning owns them. `test_bash_caps_output_and_spools_the_full_text`
+  pins caps, tail, and spool.
+- **Escape kills the running command**: `execute` takes the response's stop event and
+  `_bash` polls it between 0.1 s `communicate(timeout=…)` calls, tree-killing the moment
+  it's set — `taskkill /F /T` on win32, `killpg` against the child's own session on POSIX
+  (hence `start_new_session` in the `Popen`). The cancelled worker discards the stopped
+  result; the point is the subprocess dies in a tick, not 120 s later.
+  shortcut: POSIX children that `setsid` themselves escape the killpg — the shell itself
+  always dies. `test_bash_dies_when_the_stop_event_is_set` pins the timing.
+- **The system prompt names the real shell**: `SYSTEM_PROMPT`'s shell guidance is built
+  from the same `sys.platform` branch `_bash` uses — PowerShell cmdlets on win32, POSIX
+  on `/bin/sh` — so a Unix model doesn't burn its first call on `Get-ChildItem`.
+  `test_system_prompt_names_the_real_shell` pins it.
 - **The context is assembled per request**: system prompt + `AGENTS.md` (re-read from disk
   every turn — the model may edit it mid-session) + the skills index + the session path +
   tool schemas. Nothing
@@ -229,9 +264,12 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 - **The working bar is one persistent widget, owned by the current response**:
   `start_response` picks a random phrase from `~/.pebble/spinner_texts.json` (seeded with
   defaults on first launch; a missing, corrupt, or emptied file falls back to them, never
-  a boot crash — loaded once in `on_mount`) and shows `#working`; each stream leg that
-  ends in tool calls re-picks it — a fresh text every agent turn
-  (`test_tool_calls_execute_and_feed_back` pins the re-pick); `_respond`'s `finally`
+  a boot crash — loaded once in `on_mount`) and shows `#working`; while a call executes,
+  the label is the live action — `_tool_label`: `bash · <command>` / `edit · <path>`,
+  set per call — and the phrase re-pick lands after the tool loop, so a fresh text covers
+  every resumed stream leg (`test_tool_calls_execute_and_feed_back` pins the re-pick,
+  `test_footer_updates_between_agent_legs` the live label read from inside the tool
+  thread); `_respond`'s `finally`
   hides it **only when its stop event is still `self._stop`** — a replaced response's
   cancelled worker must not hide its successor's bar. The transcript `LoadingIndicator`
   (mounted per stream leg) is gone; the bar's interval ticks but skips re-rendering while

@@ -78,13 +78,38 @@ class ThinkingBlock(Collapsible):
         self._body.update(plain(self._text))
 
 
-class ToolCall(Collapsible):
-    """A tool call with its output, collapsed by default (Ctrl+O toggles all)."""
+def diff_markup(diff: str) -> str:
+    """A unified diff tinted for the ToolCall body: + green, - red, @@/file
+    headers gray. Every line goes through plain() first — brackets in code
+    must never reach the markup parser raw."""
+    tinted = []
+    for line in diff.splitlines():
+        text = plain(line)
+        if line.startswith(("---", "+++", "@@")):
+            tinted.append(f"[#8b93a1]{text}[/]")
+        elif line.startswith("+"):
+            tinted.append(f"[#7ee787]{text}[/]")
+        elif line.startswith("-"):
+            tinted.append(f"[#f26d6d]{text}[/]")
+        else:
+            tinted.append(text)
+    return "\n".join(tinted)
 
-    def __init__(self, tool: str, args: str, output: str, seconds: float) -> None:
+
+class ToolCall(Collapsible):
+    """A tool call with its output, collapsed by default (Ctrl+O toggles all).
+    edit/write also carry the applied unified diff — tinted, UI-only."""
+
+    def __init__(
+        self, tool: str, args: str, output: str, seconds: float, diff: str | None = None
+    ) -> None:
         shown = args if len(args) <= 60 else args[:57] + "…"
+        body = plain(output) + ("\n" + diff_markup(diff) if diff else "")
+        # direct reference: query_one(Static) is ambiguous here, CollapsibleTitle
+        # is also a Static (and wins the query) — hold the body you assert on
+        self._body = Static(body, classes="tool-output")
         super().__init__(
-            Static(plain(output), classes="tool-output"),
+            self._body,
             title=f"{plain(tool)}  {plain(shown)}  [dim]({seconds:.1f}s)[/]",
             collapsed=True,
             classes="tool",

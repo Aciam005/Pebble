@@ -600,11 +600,6 @@ class PebbleApp(App[None]):
                 self.refresh_status()  # the footer follows each leg, not only the loop's end
                 if not calls:
                     break
-                # this turn ended in tool calls — the next leg is a new turn,
-                # so the working bar picks a fresh phrase
-                self.query_one("#working", WorkingLine).set_label(
-                    random.choice(self._spinner_texts)
-                )
                 # a tool turn: record it, run every call, feed the results back
                 self.session.append("assistant", content=reply_text)
                 for call in calls:
@@ -613,13 +608,22 @@ class PebbleApp(App[None]):
                         arguments=call["arguments"],
                     )
                 for call in calls:
+                    # live telemetry: while a call runs, the bar names it
+                    self.query_one("#working", WorkingLine).set_label(
+                        self._tool_label(call)
+                    )
                     started = time.perf_counter()
-                    output = await asyncio.to_thread(self._run_tool, call)
+                    output, diff = await asyncio.to_thread(self._run_tool, call)
                     self.session.append("tool_result", callId=call["id"], content=output)
                     await self.say(
                         ToolCall(call["name"], call["arguments"], output,
-                                 time.perf_counter() - started)
+                                 time.perf_counter() - started, diff)
                     )
+                # this turn ended in tool calls — the next leg is a new turn,
+                # so the working bar picks a fresh phrase for the resumed stream
+                self.query_one("#working", WorkingLine).set_label(
+                    random.choice(self._spinner_texts)
+                )
                 reply, reply_text = None, ""
         except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
             await self.say(Static(f"✗ {plain(str(err))}", classes="error"))
@@ -630,23 +634,36 @@ class PebbleApp(App[None]):
                 self.query_one("#working").display = False
             self.refresh_status()
 
-    def _run_tool(self, call: dict) -> str:
+    def _run_tool(self, call: dict) -> tuple[str, str | None]:
         """Coerce, validate, execute — a validation failure is feedback, not a
-        crash: the terse error becomes the tool result and the model retries."""
+        crash: the terse error becomes the tool result and the model retries.
+        Returns (result, diff): the diff only feeds the ToolCall card, and the
+        stop event rides along so Escape kills a running bash command."""
         schema = TOOLS_BY_NAME.get(call["name"])
         if schema is None:
-            return f"unknown tool: {call['name']}"
+            return f"unknown tool: {call['name']}", None
         try:
             args = json.loads(call["arguments"] or "{}")
         except ValueError:
-            return "arguments: invalid JSON"
+            return "arguments: invalid JSON", None
         if not isinstance(args, dict):
-            return "arguments: expected object"
+            return "arguments: expected object", None
         args = coerce(args, schema)
         errors = validate(args, schema)
         if errors:
-            return "\n".join(errors)
-        return execute(call["name"], args, Path.cwd())
+            return "\n".join(errors), None
+        return execute(call["name"], args, Path.cwd(), self._stop)
+
+    def _tool_label(self, call: dict) -> str:
+        """The working bar's live text while one call runs — 'bash · uv run
+        pytest' — the command for bash, the path for the file tools."""
+        try:
+            args = json.loads(call["arguments"] or "{}")
+        except ValueError:
+            args = {}
+        detail = str(args.get("command" if call["name"] == "bash" else "path") or "")
+        shown = detail if len(detail) <= 48 else detail[:45] + "…"
+        return f"{call['name']} · {shown}"
 
     def _record_usage(self, usage: dict | None, gen_start: float | None) -> None:
         if not usage:

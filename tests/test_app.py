@@ -3,7 +3,9 @@ to end. Chat streams come from a fake stream_chat — no model, no network."""
 
 import itertools
 import json
+import re
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -33,7 +35,16 @@ from pebble.screens import (
 )
 from pebble.session import Session, all_sessions, session_context, sessions_dir
 from pebble.skills import load_skills
-from pebble.tools import TOOLS, TOOLS_BY_NAME, coerce, execute, validate
+from pebble.tools import (
+    SYSTEM_PROMPT,
+    TOOLS,
+    TOOLS_BY_NAME,
+    _bash,
+    _cap,
+    coerce,
+    execute,
+    validate,
+)
 from pebble.widgets import (
     Banner,
     StatusBar,
@@ -635,21 +646,64 @@ def test_validate_reports_terse_errors():
 
 
 def test_execute_read_write_edit_bash(tmp_path):
-    assert execute("write", {"path": "a.txt", "content": "one\ntwo"}, tmp_path) == (
-        f"wrote {tmp_path / 'a.txt'} (2 lines)"
+    result, diff = execute("write", {"path": "a.txt", "content": "one\ntwo"}, tmp_path)
+    assert result == f"wrote {tmp_path / 'a.txt'} (2 lines)"
+    # a new file: the diff is all additions, header and hunks
+    assert "+one" in (diff or "") and "+two" in (diff or "")
+    assert "-one" not in (diff or "")
+    assert execute("read", {"path": "a.txt"}, tmp_path) == ("1: one\n2: two", None)
+    assert execute("read", {"path": "a.txt", "offset": 2, "limit": 1}, tmp_path) == (
+        "2: two", None
     )
-    assert execute("read", {"path": "a.txt"}, tmp_path) == "1: one\n2: two"
-    assert execute("read", {"path": "a.txt", "offset": 2, "limit": 1}, tmp_path) == "2: two"
-    assert execute(
+    result, diff = execute(
         "edit", {"path": "a.txt", "edits": [{"oldText": "one", "newText": "ONE"}]}, tmp_path
-    ) == f"edited {tmp_path / 'a.txt'} (1 edit)"
-    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "ONE\ntwo"
-    assert "hi" in execute("bash", {"command": "echo hi"}, tmp_path)
-    assert "file not found" in execute("read", {"path": "nope.txt"}, tmp_path)
-    assert "not found in" in execute(
-        "edit", {"path": "a.txt", "edits": [{"oldText": "zzz", "newText": "x"}]}, tmp_path
     )
-    assert execute("read", {"path": "pic.png"}, tmp_path) == "images are not supported yet"
+    assert result == f"edited {tmp_path / 'a.txt'} (1 edit)"
+    assert "-one" in (diff or "") and "+ONE" in (diff or "")  # the change, as a diff
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "ONE\ntwo"
+    out, none = execute("bash", {"command": "echo hi"}, tmp_path)
+    assert "hi" in out and none is None
+    assert execute("read", {"path": "nope.txt"}, tmp_path) == (
+        f"path: file not found: {tmp_path / 'nope.txt'}",
+        None,
+    )
+    assert execute(
+        "edit", {"path": "a.txt", "edits": [{"oldText": "zzz", "newText": "x"}]}, tmp_path
+    ) == (f"edits[0].oldText: not found in {tmp_path / 'a.txt'}", None)
+    assert execute("read", {"path": "pic.png"}, tmp_path) == ("images are not supported yet", None)
+
+
+def test_system_prompt_names_the_real_shell():
+    # a Linux model told to run Get-ChildItem burns its first tool call
+    assert ("PowerShell" in SYSTEM_PROMPT) == (sys.platform == "win32")
+    assert ("POSIX sh" in SYSTEM_PROMPT) == (sys.platform != "win32")
+
+
+def test_bash_caps_output_and_spools_the_full_text():
+    big = "\n".join(f"line {i}" for i in range(500))
+    capped = _cap(big)
+    assert "(showing last 200 of 500 lines" in capped
+    assert "line 499" in capped and "line 100" not in capped  # the tail: 300..499
+    spool = Path(re.search(r"full output in (.+?);", capped).group(1))
+    assert spool.read_text(encoding="utf-8") == big  # the model reads it all back
+    spool.unlink()
+    assert _cap("hi") == "hi" and _cap("") == "(no output)"  # small stays inline
+    assert "(showing last 200 of 210 lines" in _cap(  # the line cap trips alone
+        "\n".join(f"l{i}" for i in range(210))
+    )
+    # one line bigger than the byte cap: snipped inline, spooled whole
+    capped_line = _cap("x" * 40_000)
+    assert len(capped_line) < 41_000 and "…" in capped_line
+
+
+def test_bash_dies_when_the_stop_event_is_set(tmp_path):
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    command = "Start-Sleep -Seconds 30" if sys.platform == "win32" else "sleep 30"
+    started = time.perf_counter()
+    result = _bash(command, None, tmp_path, stop)
+    assert time.perf_counter() - started < 5  # a tick, not the command's lifetime
+    assert result == "(stopped by user)"
 
 
 # -- sessions: the JSONL tree ------------------------------------------------
@@ -760,6 +814,25 @@ def test_toolcall_title_survives_a_truncated_bracket_pair():
     assert title.endswith("(0.7s)")
 
 
+def test_toolcall_card_tints_the_diff():
+    diff = "\n".join([
+        "--- src/app.py",
+        "+++ src/app.py",
+        "@@ -1,2 +1,2 @@",
+        "-old [risky]",
+        "+new",
+        " context",
+    ])
+    call = ToolCall("edit", '{"path": "app.py", "edits": []}', "edited app.py (1 edit)", 0.2, diff)
+    markup = str(call._body.content)
+    # plain() first, then tint: the bracket in code must never parse
+    assert "[#7ee787]+new[/]" in markup
+    assert "[#f26d6d]-old \\[risky][/]" in markup
+    assert "[#8b93a1]--- src/app.py[/]" in markup
+    rendered = Content.from_markup(markup).plain  # round-trips, no MarkupError
+    assert "-old [risky]" in rendered and "+new" in rendered
+
+
 def test_plain_escapes_every_bracket_for_textual_markup():
     # any arbitrary text — complete tags, an escaped pair, a lone closer, a
     # trailing backslash — must render verbatim, never parse, never raise
@@ -805,6 +878,9 @@ async def test_tool_calls_execute_and_feed_back(tmp_path, monkeypatch):
             {"role": "tool", "tool_call_id": "call_1", "content": f"wrote {target} (1 line)"}
         ]
         assert len(app.query(ToolCall)) == 1  # rendered in the transcript
+        body = str(app.query_one(ToolCall)._body.content)
+        assert "[#7ee787]+hi[/]" in body  # the write's diff, tinted on the card
+        assert "wrote" in body  # the terse line still leads it
         assert app.query_one(Markdown).source == "written"
         # the file records the whole exchange, append-only — usage per streamed
         # response, the tool turn between them, the final reply last
@@ -1054,10 +1130,12 @@ async def test_footer_updates_between_agent_legs(tmp_path, monkeypatch):
     # the footer must show each leg's usage as it lands, not only at the end
     seen = {}
     status = None  # set once the app mounts; read from the tool thread below
+    working = None
 
-    def fake_execute(name, args, cwd):
+    def fake_execute(name, args, cwd, stop=None):
         seen["stats"] = status.last_stats  # the footer between leg 1 and leg 2
-        return "ok"
+        seen["label"] = str(working._label.content)  # the live action while it runs
+        return "ok", None
 
     monkeypatch.setattr("pebble.app.execute", fake_execute)
     legs: list[list[dict]] = []
@@ -1075,12 +1153,14 @@ async def test_footer_updates_between_agent_legs(tmp_path, monkeypatch):
     app = _connected_app(tmp_path / "user")
     async with app.run_test() as pilot:
         status = app.query_one("#status", StatusBar)
+        working = app.query_one("#working", WorkingLine)
         editor = app.query_one("#prompt", TextArea)
         editor.load_text("hi")
         await pilot.press("enter")
         await app.workers.wait_for_complete()
 
         assert "↑[b]7[/]" in seen["stats"]  # leg 1's tokens, before leg 2 ran
+        assert seen["label"] == "bash · ls"  # the running call, not a spinner joke
         assert "↑[b]18[/]" in status.last_stats  # both legs once the loop ends
 
 
