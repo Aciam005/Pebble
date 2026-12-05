@@ -496,11 +496,15 @@ async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypa
 
 
 async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
+    fetches = 0
+
+    def fake_levels(conn, model):
+        nonlocal fetches
+        fetches += 1
+        return {"values": ["low", "medium", "high"], "default": "medium"}
+
     monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
-    monkeypatch.setattr(
-        "pebble.app.fetch_reasoning_levels",
-        lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
-    )
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", fake_levels)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
     save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
@@ -517,6 +521,7 @@ async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
         await pilot.press("enter")  # the menu again, from the cached levels
         await pilot.pause()
         assert isinstance(app.screen, ReasoningModal)
+        assert fetches == 1  # cached from /models — no duplicate /api/show fetch
         await pilot.press("escape")  # keep the current level — nothing saved
         await app.workers.wait_for_complete()
 
@@ -549,6 +554,48 @@ async def test_thinking_command_falls_back_to_generic_levels(tmp_path, monkeypat
         last = app.session.entries[-1]
         assert last["type"] == "thinking" and last["level"] == "none"  # recorded
         assert "think-0" in editor.classes  # the border follows the pick
+
+
+async def test_thinking_levels_survive_fetch_errors_and_boolean_false_picks(tmp_path, monkeypatch):
+    def boom(conn, model):
+        raise OSError("offline")
+
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["bool-model"])
+    monkeypatch.setattr("pebble.app.fetch_reasoning_levels", boom)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # failed /api/show must not undo or block the pick
+        await app.workers.wait_for_complete()
+        assert app.model == "bool-model"
+        assert not isinstance(app.screen, ReasoningModal)
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/thinking")
+        await pilot.press("enter")  # failed /api/show falls back to generic levels
+        await pilot.pause()
+        assert isinstance(app.screen, ReasoningModal)
+        assert app.screen.levels == {"values": ("none", "medium", "high")}
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+
+        monkeypatch.setattr(
+            "pebble.app.fetch_reasoning_levels",
+            lambda conn, model: {"values": [False, True], "default": True},
+        )
+        editor.load_text("/thinking")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("up")  # move from default True (index 1) to False (index 0)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        assert load_model_reasoning(user_dir, "https://ollama.com/v1", "bool-model") is False
+        last = app.session.entries[-1]
+        assert last["type"] == "thinking" and last["level"] is False
 
 
 async def test_connect_escape_closes_menu_without_saving(tmp_path):
