@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal
-from textual.widgets import Collapsible, Static, TextArea
+from textual.containers import Container, Horizontal, VerticalScroll
+from textual.widgets import Button, Collapsible, Static, TextArea
+
+from . import __version__
 
 THINKING_LEVELS = ("none", "medium", "high")  # generic fallback when a model's levels are unknown
 
@@ -19,12 +21,51 @@ def plain(text: str) -> str:
     return text.replace("[", "\\[")
 
 
+class Transcript(VerticalScroll):
+    """The scrolling transcript. It follows new content while `follow` holds;
+    any scroll that lands short of the end stops the following and shows the
+    Jump to Bottom button — `jump_to_end` lands back at the end and follows."""
+
+    def __init__(self) -> None:
+        super().__init__(id="transcript")
+        self.follow = True
+        # direct references, held from construction: the scroll watcher can run
+        # before on_mount, and query_one would be needless anyway
+        self._jump = Button("Jump to Bottom", id="jump")
+        # dock placement ignores `align` — a docked leaf always lands at x=0.
+        # The button rides a full-width docked wrapper whose align right-places
+        # it, the same trick Textual's toast rack uses for top-right toasts.
+        self._dock = Container(self._jump, id="jump-dock")
+
+    def compose(self) -> ComposeResult:
+        yield self._dock  # styles.tcss docks it bottom, display: none
+
+    def watch_scroll_y(self, old: float, new: float) -> None:
+        super().watch_scroll_y(old, new)  # the scrollbar position must follow
+        # position-based: wheel, scrollbar drag, keys — every path lands here,
+        # and a programmatic scroll is indistinguishable (how tests drive it)
+        self.follow = self.is_vertical_scroll_end
+        self._dock.display = not self.follow
+
+    def jump_to_end(self) -> None:
+        """The bottom of the transcript, following again — the button's
+        press action and the reset a fresh session starts from."""
+        self.scroll_end(animate=False)  # deferred past the next refresh, to
+        # the true bottom (scroll_end computes max_scroll_y after layout)
+        self.follow = True
+        self._dock.display = False
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button is self._jump:
+            self.jump_to_end()
+
+
 class Banner(Static):
     """Startup header, Pi-style: version and hint."""
 
     def __init__(self) -> None:
         super().__init__(
-            "[b]Pebble[/] [dim]v0.1.0 — Agent-067[/]\n"
+            f"[b]Pebble[/] [dim]v{__version__} — Agent-067[/]\n"
             "[dim]type a prompt, or / for commands — enter to send[/]",
             classes="banner",
         )
