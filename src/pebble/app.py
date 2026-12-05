@@ -21,7 +21,6 @@ from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
@@ -57,6 +56,7 @@ from .widgets import (
     StatusBar,
     ThinkingBlock,
     ToolCall,
+    Transcript,
     UserMessage,
     WorkingLine,
     plain,
@@ -111,7 +111,7 @@ class PebbleApp(App[None]):
     # -- layout ----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="transcript"):
+        with Transcript():
             yield Banner()
         yield OptionList(id="palette")
         yield WorkingLine(id="working")
@@ -144,9 +144,11 @@ class PebbleApp(App[None]):
     async def _reset_transcript(self) -> None:
         """An empty transcript: every widget out, the banner back — the shared
         start of /new and a session switch."""
-        transcript = self.query_one("#transcript", VerticalScroll)
-        for child in list(transcript.children):
+        transcript = self.query_one("#transcript", Transcript)
+        # the docked Jump to Bottom strip is infrastructure, not history
+        for child in [c for c in transcript.children if c.id != "jump-dock"]:
             await child.remove()
+        transcript.jump_to_end()  # a fresh session streams into view again
         await self.say(Banner())
 
     async def _resume_session(self, session: Session) -> None:
@@ -195,10 +197,17 @@ class PebbleApp(App[None]):
     # -- transcript -------------------------------------------------------
 
     async def say(self, widget: Widget) -> None:
-        """Mount a widget into the transcript and keep it scrolled to the end."""
-        transcript = self.query_one("#transcript", VerticalScroll)
+        """Mount a widget into the transcript, scrolling to the end only while
+        the user still follows it."""
+        transcript = self.query_one("#transcript", Transcript)
         await transcript.mount(widget)
-        transcript.scroll_end(animate=False)
+        self._keep_bottom()
+
+    def _keep_bottom(self) -> None:
+        """Follow new content only while the user hasn't scrolled away."""
+        transcript = self.query_one("#transcript", Transcript)
+        if transcript.follow:
+            transcript.scroll_end(animate=False)
 
     def refresh_status(self) -> None:
         self.query_one("#status", StatusBar).render_stats(
@@ -592,6 +601,8 @@ class PebbleApp(App[None]):
                         calls.append(value)
                     elif kind == "usage":
                         usage = value
+                    # keep the growing reply in view while the user follows it
+                    self._keep_bottom()
                 if thinking is not None:
                     thinking.collapsed = True
                     thinking = None

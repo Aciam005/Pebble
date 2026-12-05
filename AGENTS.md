@@ -33,7 +33,12 @@ and resumes that folder's newest session. Tool pass: edit/write results carry a 
 diff revealed tinted on the Ctrl+O card, the working bar names the running call live
 (`◆ bash · uv run pytest`), `bash` caps its output (last 200 lines / 32 KB, the full text
 spooled to a temp file the model reads back) and dies within a tick of Escape, and the
-system prompt names the real shell per platform.
+system prompt names the real shell per platform. Follow pass: the transcript follows
+the stream as it plays, any scroll away stops the following and surfaces a Jump to
+Bottom button (docked bottom-right, above the footer), and pressing it — or scrolling
+back to the end — resumes the following; the version is single-sourced in
+`src/pebble/__init__.py` (`__version__`: the banner renders it, pyproject reads it
+via hatch), bumped +0.0.1 with every feature/fix pass.
 
 
 ## Commands
@@ -49,17 +54,17 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json`, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Banner`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
-| `src/pebble/__init__.py` | Package marker only |
-| `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps |
+| `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
+| `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
 | `README.md` | User-facing run instructions + key table |
 
 ## Tests and generated files (not part of the TUI)
@@ -70,6 +75,8 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   tool calls execute and feed back (the bar naming the running call live, a fresh
   phrase resuming after the tools, the write's diff tinted on the card), validation
   failures reach the model without executing,
+  the transcript follows the stream (a scroll away stops it, the Jump to Bottom
+  button resumes it),
   sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
   `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
   returns on a fresh boot and `/new`, the `/models` search filters as you type, the
@@ -95,7 +102,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title, the
-  tinted diff card) are
+  tinted diff card) and the banner's `__version__` render are
   unit-tested directly. The SSE layer is unit-tested against a faked `urlopen` (no
   monkeypatched `stream_chat`): `stream_chat` itself — both reasoning spellings,
   usage/`[DONE]`/keepalive lines, tool-call fragments accumulated per index with
@@ -275,6 +282,20 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   (mounted per stream leg) is gone; the bar's interval ticks but skips re-rendering while
   hidden. The phrase goes through `plain()` — the file is user-editable.
   `test_working_bar_shows_a_phrase_and_hides_when_done` pins show, phrase, and hide.
+- **The transcript follows, scrolling away opts out**: `Transcript.watch_scroll_y`
+  recomputes `follow` from position (`is_vertical_scroll_end`) on every scroll — wheel,
+  scrollbar drag, keys, and programmatic alike — and shows the docked Jump to Bottom
+  button exactly while following is off; every stream event and every `say` mount goes
+  through `_keep_bottom`, which scrolls only while `follow` holds (`scroll_end` defers
+  past the next refresh, so it always lands at the true bottom, never a frame short).
+  Pressing the button — or scrolling back to the end, the same position check — resumes
+  following (`jump_to_end`), and `/new` resets to following; the button is transcript
+  infrastructure, so `_reset_transcript` filters it out when clearing history.
+  Dock placement ignores `align` — a docked leaf always lands at x=0 — so the button
+  rides a full-width docked wrapper (`#jump-dock`, `width: 1fr`) whose
+  `align: right bottom` right-places it, the toast rack's own trick.
+  Position-based means headless tests drive it with a plain `scroll_to`.
+  `test_transcript_follows_and_jump_button` pins the whole flow.
 - **Children of a `Horizontal` need explicit widths**: Textual's base widget fills the
   container, so the first child pushes the rest off-screen — the old `ThinkingLine`'s
   `LoadingIndicator` (`width: 100%`) silently hid its "thinking…" label, and the working
@@ -318,4 +339,10 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   OptionList prompts are markup-parsed — the sessions menu runs every title and path
   through `plain()` (`test_footer_context_bar_tracks_the_last_request` pins value, order,
   reset; `test_context_bar_fills_and_warns_by_load` the thresholds).
+- **The version bumps every pass**: `__version__` in `src/pebble/__init__.py` is the
+  single source — the banner renders it, pyproject declares `dynamic = ["version"]` and
+  reads it via `[tool.hatch.version]`, and `uv sync` refreshes uv.lock and the
+  installed dist after a bump. Every feature/fix pass increments the last digit by 1
+  (0.0.9 → 0.0.10, digits never carry), skipped only when the user says otherwise.
+  `test_banner_shows_the_package_version` pins banner↔`__version__`.
 

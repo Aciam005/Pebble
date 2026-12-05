@@ -9,6 +9,24 @@ Screen {
     padding: 0 1;
 }
 
+/* Jump to Bottom: shown only while the user is scrolled away. The wrapper
+   spans the docked strip (width: 1fr) — dock placement ignores `align` on a
+   leaf, so the wrapper's align right-places the button, exactly how the
+   toast rack lands its toasts top-right. */
+#jump-dock {
+    dock: bottom;
+    align: right bottom;
+    width: 1fr;
+    height: auto;
+    display: none;
+}
+#jump {
+    margin: 0 1 0 0;
+    background: #151a21;
+    border: tall #2a303b;
+    color: #9ecbff;
+}
+
 .banner {
     margin: 0 0 1 0;
 }

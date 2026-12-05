@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+from pebble import __version__
 from pebble.app import COMMANDS, PebbleApp
 from pebble.chat import reasoning_effort, stream_chat
 from pebble.connections import (
@@ -50,6 +51,7 @@ from pebble.widgets import (
     StatusBar,
     ThinkingBlock,
     ToolCall,
+    Transcript,
     UserMessage,
     WorkingLine,
     context_bar,
@@ -59,7 +61,7 @@ from textual.content import Content
 from textual.events import TextSelected
 from textual.geometry import Offset
 from textual.selection import Selection
-from textual.widgets import Input, Markdown, OptionList, Static, TextArea
+from textual.widgets import Button, Input, Markdown, OptionList, Static, TextArea
 from textual.widgets._toast import Toast  # private path — Textual doesn't export it
 
 
@@ -112,6 +114,50 @@ async def test_prompt_streams_reasoning_reply_and_usage(tmp_path, monkeypatch):
         assert app.tok_s is not None  # measured from the first content byte
         stats = app.query_one("#status", StatusBar).last_stats
         assert "↑[b]5[/]" in stats and "↓[b]2[/]" in stats
+
+
+async def test_transcript_follows_and_jump_button(tmp_path, monkeypatch):
+    # the transcript follows the stream; scrolling away stops it (the button
+    # appears), new content never yanks the reader back, the button resumes
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        yield ("content", "line\n\n" * 60)  # taller than the 24-row terminal
+        yield ("usage", {"prompt_tokens": 5, "completion_tokens": 2})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        transcript = app.query_one("#transcript", Transcript)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()  # scroll_end defers past one refresh
+        assert transcript.follow  # followed the tall reply to its end
+        assert transcript.scroll_y == transcript.max_scroll_y > 0
+        assert not transcript._dock.display
+
+        transcript.scroll_to(y=0, animate=False)  # the user reads history
+        await pilot.pause()
+        assert not transcript.follow and transcript._dock.display
+        assert transcript._jump.region.right >= 70  # right-placed — a docked
+        # leaf always lands at x=0, so the wrapper's align must do the work
+
+        editor.load_text("more")  # new content lands without yanking
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert transcript.scroll_y == 0
+
+        await pilot.click("#jump")
+        await pilot.pause()
+        assert transcript.follow  # back at the end, following again
+        assert transcript.scroll_y == transcript.max_scroll_y > 0
+        assert not transcript._dock.display
+
+
+def test_banner_shows_the_package_version():
+    # the banner is where the user reads the version — the single source
+    assert f"v{__version__}" in str(Banner().content)
 
 
 async def test_history_carries_the_previous_turn(tmp_path, monkeypatch):
@@ -1480,6 +1526,8 @@ async def test_toasts_land_top_right(tmp_path):
     async with app.run_test(notifications=True) as pilot:
         app.notify("Copied to Clipboard!", timeout=2)
         await pilot.pause()
+        # toasts slide in — assert the landed position, never a mid-flight frame
+        await pilot.wait_for_scheduled_animations()
         toast = app.screen.query_one(Toast)
         assert toast.region.y <= 3  # the top rows, not the bottom default
         assert toast.region.right >= 70  # right-aligned on the 80-wide test screen
