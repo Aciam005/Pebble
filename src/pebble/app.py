@@ -23,6 +23,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
 
 from .chat import reasoning_effort, stream_chat
 from .connections import (
@@ -73,6 +74,8 @@ COMMANDS = {  # name -> help
     "/help": "show keys",
 }
 
+_ARG_COMMANDS = frozenset({"/cd"})  # picking inserts "<cmd> " so the user types the arg
+
 _END = object()  # sentinel: stream_chat is exhausted
 
 
@@ -113,7 +116,9 @@ class PebbleApp(App[None]):
     def compose(self) -> ComposeResult:
         with Transcript():
             yield Banner()
-        yield OptionList(id="palette")
+        palette = OptionList(id="palette")
+        palette.can_focus = False  # clicking selects an option without stealing editor focus
+        yield palette
         yield WorkingLine(id="working")
         yield PromptInput(id="prompt")
         yield StatusBar(id="status")
@@ -223,9 +228,67 @@ class PebbleApp(App[None]):
 
     # -- input ------------------------------------------------------------
 
+    def _set_prompt(self, text: str) -> None:
+        """Replace the editor text and place the cursor at its end — TextArea.load_text
+        resets the cursor to (0, 0), which made typing after Tab prepend."""
+        editor = self.query_one("#prompt", PromptInput)
+        editor.load_text(text)
+        editor.cursor_location = (0, len(text))
+
+    def _hide_palette(self) -> None:
+        self.query_one("#palette", OptionList).display = False
+        self._palette_names = []
+
+    def _palette_selected(self) -> str | None:
+        """The currently highlighted palette command, or None when closed/unmatched."""
+        palette = self.query_one("#palette", OptionList)
+        if not (palette.display and self._palette_names):
+            return None
+        index = palette.highlighted if palette.highlighted is not None else 0
+        if index >= len(self._palette_names):
+            return None
+        return self._palette_names[index]
+
+    def _palette_row(self, name: str, pad: int) -> str:
+        """Format one palette row: bold command + dim description, both through
+        plain() so brackets in skill descriptions render verbatim."""
+        desc = " ".join(self._commands[name].split())
+        if not desc:
+            return f"[b]{plain(name)}[/]"
+        gap = " " * max(pad - len(name) + 2, 2)
+        return f"[b]{plain(name)}[/]{gap}[dim]{plain(desc)}[/]"
+
+    async def _activate_palette_command(self, cmd: str, *, from_exact: bool) -> None:
+        """Execute a palette command (Enter or mouse click). Commands that
+        require an argument (e.g. /cd) fill '<cmd> ' with the cursor at the end
+        unless the user explicitly pressed Enter on the exact bare command."""
+        self._hide_palette()  # synchronous: guards rapid double-click / double-Enter
+        editor = self.query_one("#prompt", PromptInput)
+        if cmd in _ARG_COMMANDS and not from_exact:
+            self._set_prompt(f"{cmd} ")
+            editor.focus()
+            return
+        editor.load_text("")
+        editor.focus()
+        await self.run_command(cmd)
+
     async def submit_prompt(self) -> None:
         editor = self.query_one("#prompt", PromptInput)
-        text = editor.text.strip()
+        raw = editor.text
+        text = raw.strip()
+        selected = self._palette_selected()
+        if (
+            selected is not None
+            and raw.startswith("/")
+            and " " not in raw
+            and "\n" not in raw
+            and selected.lower().startswith(raw.lower())
+        ):
+            await self._activate_palette_command(
+                selected, from_exact=(text.lower() == selected.lower())
+            )
+            return
+        self._hide_palette()
         editor.load_text("")
         editor.focus()
         if not text:
@@ -253,15 +316,32 @@ class PebbleApp(App[None]):
         """Show the command palette while the editor holds a bare '/command'."""
         palette = self.query_one("#palette", OptionList)
         if text.startswith("/") and " " not in text and "\n" not in text:
-            self._palette_names = [c for c in self._commands if c.startswith(text)]
-            options = [f"{name:<10} {self._commands[name]}" for name in self._palette_names]
-            options += ["(no match)"] if not self._palette_names else []
+            needle = text.lower()
+            self._palette_names = [
+                c for c in self._commands if c.lower().startswith(needle)
+            ]
+            if self._palette_names:
+                max_pad = min(20, max(10, self.size.width // 3)) if self.size.width else 20
+                pad = min(max(len(n) for n in self._palette_names), max_pad)
+                options: list[str | Option] = [
+                    self._palette_row(n, pad) for n in self._palette_names
+                ]
+            else:
+                options = [Option("[dim](no match)[/]", disabled=True)]
             palette.clear_options().add_options(options)
             palette.highlighted = 0 if self._palette_names else None
             palette.display = True
         else:
-            palette.display = False
-            self._palette_names = []
+            self._hide_palette()
+
+    def on_resize(self) -> None:
+        palettes = self.query("#palette")
+        if palettes and palettes.first(OptionList).display:
+            palette = palettes.first(OptionList)
+            prev = palette.highlighted
+            self.refresh_palette(self.query_one("#prompt", PromptInput).text)
+            if prev is not None and prev < len(self._palette_names):
+                palette.highlighted = prev
 
     def palette_move(self, delta: int) -> bool:
         """Up/Down while the palette is open: move its highlight, wrapping.
@@ -274,13 +354,24 @@ class PebbleApp(App[None]):
         return True
 
     def palette_complete(self) -> None:
-        """TAB: complete the editor with the highlighted command. load_text
+        """TAB: complete the editor with the highlighted command and move the
+        cursor to its end so arguments append instead of prepending. load_text
         fires Changed, so the palette re-renders around the exact match."""
-        palette = self.query_one("#palette", OptionList)
-        if not (palette.display and self._palette_names):
+        cmd = self._palette_selected()
+        if cmd is None:
             return
-        index = palette.highlighted if palette.highlighted is not None else 0
-        self.query_one("#prompt", PromptInput).load_text(self._palette_names[index])
+        self._set_prompt(cmd)
+
+    async def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        if event.option_list.id != "palette":
+            return
+        if event.option_index >= len(self._palette_names):
+            return
+        await self._activate_palette_command(
+            self._palette_names[event.option_index], from_exact=False
+        )
 
     async def run_command(self, text: str) -> None:
         name = text.split()[0]

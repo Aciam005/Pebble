@@ -38,7 +38,12 @@ the stream as it plays, any scroll away stops the following and surfaces a Jump 
 Bottom button (docked bottom-right, above the footer), and pressing it — or scrolling
 back to the end — resumes the following; the version is single-sourced in
 `src/pebble/__init__.py` (`__version__`: the banner renders it, pyproject reads it
-via hatch), bumped +0.0.1 with every feature/fix pass.
+via hatch), bumped +0.0.1 with every feature/fix pass. Palette pass: `Tab` puts
+the cursor at the command's end so arguments append, `Enter` or clicking a row
+runs the highlighted suggestion (or pre-fills `"/cd "` with a trailing space when
+picked from a prefix), `#palette` auto-sizes (`height: auto; max-height: 50%`)
+and keeps focus in `#prompt` (`can_focus = False`), rows escape markup via
+`plain()`, and `(no match)` is disabled.
 
 
 ## Commands
@@ -253,9 +258,16 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   `test_toolcall_title_survives_a_truncated_bracket_pair` the crash itself.
 - **The palette owns ↑/↓/Tab while it is open**: they are priority bindings on
   `PromptInput`; the palette visible → move its highlight (wrapping) / complete the editor
-  with the selected command (`load_text` fires `Changed`, so the palette re-renders around
-  the exact match); palette closed → they delegate to `TextArea`'s own cursor actions, so
-  the editor never loses its keys. `test_palette_arrows_and_tab_complete` pins both sides.
+  with the selected command and put the cursor at the end (`_set_prompt`, so arguments
+  append instead of prepending; `load_text` fires `Changed`, so the palette re-renders
+  around the exact match); `Enter` executes the highlighted suggestion (or pre-fills
+  `"/cd "` when `/cd` is selected from a prefix, keeping bare `"/cd"` + `Enter` as the
+  usage check), clicking a row selects via `OptionSelected` without stealing focus
+  (`can_focus = False`), `#palette` auto-sizes (`height: auto; max-height: 50%`), every
+  row escapes command and description with `plain()`, and `(no match)` is disabled;
+  palette closed → keys delegate to `TextArea`'s own cursor actions, so the editor never
+  loses its keys. `test_palette_arrows_and_tab_complete` and the palette UX tests pin
+  both sides.
 - **`/cd` moves the work and the record**: `os.chdir` + `Session.move` relocate the file
   into the new cwd's session folder, a record-only `cd` entry notes it, and everything that
   reads `Path.cwd()` at use time (tool paths, `AGENTS.md`, new sessions) simply follows.

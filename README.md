@@ -46,9 +46,9 @@ into every folder, sessions are kept per folder.
 
 | key | action |
 |---|---|
-| `Enter` | send prompt / run command |
+| `Enter` | send prompt / run command (or highlighted palette suggestion) |
 | `Shift+Enter` | newline (needs a terminal with enhanced keyboard support, e.g. Windows Terminal) |
-| `/` | command palette (type `/` in the editor) |
+| `/` | command palette (type `/` in the editor; click a row or press `Enter` to pick) |
 | `↑` / `↓` | move the palette's suggestion while it is open |
 | `Tab` | complete the command with the selected suggestion |
 | `Ctrl+O` | expand / collapse tool output |
