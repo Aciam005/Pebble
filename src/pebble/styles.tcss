@@ -85,7 +85,8 @@ Markdown {
 
 /* Slash-command palette (appears above the editor while typing '/…'). */
 #palette {
-    height: 12;
+    height: auto;
+    max-height: 50%;
     border: tall #2a303b;
     background: #151a21;
 }

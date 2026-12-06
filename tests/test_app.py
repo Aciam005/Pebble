@@ -1259,6 +1259,187 @@ async def test_palette_arrows_and_tab_complete(tmp_path):
         assert palette.display is False
 
 
+async def test_palette_tab_places_cursor_at_end_for_arguments(tmp_path):
+    user = tmp_path / "user"
+    _write_skill(user)
+    app = PebbleApp(user_dir=user)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/c")
+        await pilot.pause()
+        await pilot.press("tab")
+        assert editor.text == "/cd"
+        assert editor.cursor_location == (0, 3)
+        await pilot.press("space", *"projects")
+        assert editor.text == "/cd projects"
+
+        editor.load_text("/skill:p")
+        await pilot.pause()
+        await pilot.press("tab")
+        assert editor.text == "/skill:pancakes"
+        assert editor.cursor_location == (0, len("/skill:pancakes"))
+        await pilot.press("space", *"flip")
+        assert editor.text == "/skill:pancakes flip"
+
+
+async def test_palette_enter_runs_highlighted_and_completes_arg_commands(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        # /co matches /connect (0) and /context (1); Down + Enter opens ContextModal
+        editor.load_text("/co")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ContextModal)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # case-insensitive prefix /MO highlights and executes /models
+        editor.load_text("/MO")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert any(
+            "no connections yet" in n.message for n in app._notifications
+        )
+
+        # /c highlights /cd; Enter fills "/cd " with cursor at end so args append
+        editor.load_text("/c")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == "/cd "
+        assert editor.cursor_location == (0, 4)
+        assert palette.display is False
+        assert app.focused is editor
+
+        await pilot.press(*"sub", "enter")
+        await pilot.pause()
+        assert Path.cwd() == (tmp_path / "sub").resolve()
+
+        # unmatched input disables placeholder and falls through on Enter
+        editor.load_text("/nope")
+        await pilot.pause()
+        assert palette.highlighted is None
+        assert palette.get_option_at_index(0).disabled is True
+        await pilot.press("enter")
+        await pilot.pause()
+        assert palette.display is False
+        assert any("unknown command" in n.message for n in app._notifications)
+
+
+async def test_palette_click_selects_without_stealing_focus(tmp_path):
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        # row 2 (/context) is at y=3 inside tall border (y=0 border, y=1 row 0)
+        editor.load_text("/")
+        await pilot.pause()
+        await pilot.click("#palette", offset=(2, 3))
+        await pilot.pause()
+        assert isinstance(app.screen, ContextModal)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is editor
+
+        # row 0 (/cd) pre-fills "/cd " and keeps focus on the editor
+        editor.load_text("/")
+        await pilot.pause()
+        await pilot.click("#palette", offset=(2, 1))
+        await pilot.pause()
+        assert editor.text == "/cd "
+        assert editor.cursor_location == (0, 4)
+        assert palette.display is False
+        assert app.focused is editor
+
+        # clicking disabled "(no match)" does nothing and keeps editor focus
+        editor.load_text("/nope")
+        await pilot.pause()
+        await pilot.click("#palette", offset=(2, 1))
+        await pilot.pause()
+        assert app.focused is editor
+        assert editor.text == "/nope"
+
+
+async def test_palette_auto_sizes_and_escapes_markup_across_viewports(tmp_path):
+    user = tmp_path / "user"
+    skill_dir = user / "skills" / "code-review"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: Code Review\ndescription: Review diffs [strict] and [/] safely\n---\nBody.",
+        encoding="utf-8",
+    )
+    plain_dir = user / "skills" / "plain"
+    plain_dir.mkdir(parents=True)
+    (plain_dir / "SKILL.md").write_text("No frontmatter here.", encoding="utf-8")
+    long_dir = user / "skills" / "super-long-code-review-skill"
+    long_dir.mkdir(parents=True)
+    (long_dir / "SKILL.md").write_text(
+        "---\nname: Long\ndescription: Detailed check\n---\nBody.",
+        encoding="utf-8",
+    )
+
+    app = PebbleApp(user_dir=user)
+    async with app.run_test(size=(80, 24)) as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        editor.load_text("/")
+        await pilot.pause()
+        prompts = []
+        for i in range(palette.option_count):
+            raw_prompt = palette.get_option_at_index(i).prompt
+            rendered = (
+                raw_prompt.plain
+                if isinstance(raw_prompt, Content)
+                else Content.from_markup(str(raw_prompt)).plain
+            )
+            prompts.append(rendered)
+        assert any("[strict] and [/] safely" in p for p in prompts)
+
+        # single match shrinks to 3 rows (1 option + 2 borders) instead of 12
+        editor.load_text("/models")
+        await pilot.pause()
+        assert palette.region.height == 3
+
+        # no match also shrinks cleanly to 3 rows
+        editor.load_text("/nope")
+        await pilot.pause()
+        assert palette.region.height == 3
+
+    # short viewport: palette caps at 50% (<= 6 rows), keeping transcript/editor/status visible
+    app_short = PebbleApp(user_dir=user)
+    async with app_short.run_test(size=(80, 12)) as pilot:
+        editor = app_short.query_one("#prompt", TextArea)
+        palette = app_short.query_one("#palette", OptionList)
+        editor.load_text("/")
+        await pilot.pause()
+        assert palette.region.height <= 6
+        assert app_short.query_one("#transcript").region.height >= 1
+        assert editor.region.height >= 1
+        assert app_short.query_one("#status").region.height == 1
+
+    # narrow viewport: renders cleanly across the full width
+    app_narrow = PebbleApp(user_dir=user)
+    async with app_narrow.run_test(size=(48, 20)) as pilot:
+        editor = app_narrow.query_one("#prompt", TextArea)
+        palette = app_narrow.query_one("#palette", OptionList)
+        editor.load_text("/")
+        await pilot.pause()
+        assert palette.display is True
+        assert palette.region.width == 48
+
+
 async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
     (tmp_path / "projects").mkdir()
