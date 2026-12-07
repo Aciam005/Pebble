@@ -157,23 +157,25 @@ class ToolCall(Collapsible):
         )
 
 
-CONTEXT_LIMIT = 500_000  # shortcut: pegged for all models — per-model limits when providers expose them
+CONTEXT_LIMIT = 500_000  # the fallback peg — a model's discovered limit (model_prefs) wins
 
 
-def context_bar(used: int | None) -> str:
+def context_bar(used: int | None, limit: int = CONTEXT_LIMIT) -> str:
     """The footer's context gauge: the last request's tokens against the
-    peg — blue under half, amber under 80%, red past it, so the bar
-    itself says when to /new. None = no request served yet."""
+    model's limit (the 500k peg when the provider exposes none) — blue under
+    half, amber under 80%, red past it, so the bar itself says when to /new.
+    None = no request served yet."""
     if used is None:
         return "ctx [░░░░░░░░░░] [dim]—[/]"
-    cells = round(min(used, CONTEXT_LIMIT) / CONTEXT_LIMIT * 10)
+    cells = round(min(used, limit) / limit * 10)
     color = (
-        "#f26d6d" if used >= CONTEXT_LIMIT * 0.8
-        else "#d29a3a" if used >= CONTEXT_LIMIT * 0.5
+        "#f26d6d" if used >= limit * 0.8
+        else "#d29a3a" if used >= limit * 0.5
         else "#9ecbff"
     )
     count = f"{used // 1000}k" if used >= 1000 else str(used)
-    return f"ctx [{color}]{'█' * cells}[/][dim]{'░' * (10 - cells)}[/] {count}/500k"
+    cap = f"{limit // 1000}k" if limit >= 1000 else str(limit)
+    return f"ctx [{color}]{'█' * cells}[/][dim]{'░' * (10 - cells)}[/] {count}/{cap}"
 
 
 class StatusBar(Horizontal):
@@ -195,16 +197,19 @@ class StatusBar(Horizontal):
         tokens_out: int,
         tok_s: float | None,
         ctx_tokens: int | None,
+        cost_usd: float | None = None,
+        ctx_limit: int = CONTEXT_LIMIT,
     ) -> None:
         speed = "—" if tok_s is None else f"{tok_s:.1f}"
-        self.last_stats = (  # shortcut: $0.00 until a provider exposes prices by API
+        cost = "—" if cost_usd is None else f"${cost_usd:,.2f}"
+        self.last_stats = (
             f"[b]{session}[/]  [dim]•[/]  "
             f"{plain(model)}  [dim]•[/]  ↑[b]{tokens_in:,}[/] ↓[b]{tokens_out:,}[/] tok"
-            f"  [dim]•[/]  [b]{speed}[/] tok/s  [dim]•[/]  $0.00  [dim]•[/]  "
+            f"  [dim]•[/]  [b]{speed}[/] tok/s  [dim]•[/]  {cost}  [dim]•[/]  "
             f"thinking: [b]{thinking}[/]"
         )
         self.query_one(".stats", Static).update(self.last_stats)
-        self.query_one(".ctx", Static).update(context_bar(ctx_tokens))
+        self.query_one(".ctx", Static).update(context_bar(ctx_tokens, ctx_limit))
         self.query_one(".cwd", Static).update(f"[dim]{plain(cwd)}[/]")
 
 

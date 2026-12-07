@@ -19,8 +19,7 @@ with the session file, and drag-selecting text copies it on release (toast top-r
 Session pass: `/sessions` opens a picker of every session, grouped by working folder
 (the current one leads and is marked) — type filters by name, a pick in another folder
 moves the cwd there without relocating the current session — and the footer gained a
-context gauge: the last request's prompt tokens against a 500k peg, blue/amber/red by
-load. Prices land later. Skills pass: Anthropic-style folders in `~/.pebble/skills/` (a
+context gauge: the last request's prompt tokens, blue/amber/red by load. Skills pass: Anthropic-style folders in `~/.pebble/skills/` (a
 `SKILL.md` with frontmatter, optional `scripts/` `references/` `assets/`) load at
 startup — each becomes `/skill:<folder>` in the palette, the system prompt lists only
 title/description/path so the model can load one itself by reading the file, and a
@@ -43,7 +42,23 @@ the cursor at the command's end so arguments append, `Enter` or clicking a row
 runs the highlighted suggestion (or pre-fills `"/cd "` with a trailing space when
 picked from a prefix), `#palette` auto-sizes (`height: auto; max-height: 50%`)
 and keeps focus in `#prompt` (`can_focus = False`), rows escape markup via
-`plain()`, and `(no match)` is disabled.
+`plain()`, and `(no match)` is disabled. Caps pass: `/models` gathers every connection
+in parallel (a hung endpoint no longer freezes the healthy ones — rows land as each
+resolves), and each model's discovered capabilities — context length from Ollama's
+`/api/show` (`num_ctx`, else the trained max) or from the `/models` data[]
+(`context_length`/`max_model_len`, OpenRouter-style `pricing.prompt`/`pricing.completion`)
+— are cached per model in `~/.pebble/model_prefs.json` at pick time; the footer's gauge
+runs against the model's real limit (the 500k peg only when a provider exposes none),
+and the cost cell shows the session's true spend (`—` when the provider has no prices),
+recorded per usage entry as `costUsd` and restored on resume. Browse pass: `/models`
+browsing is sturdy end to end — ↑/↓ wrap the list ends with the window following every
+press (`_move_highlight`, shared with `/sessions`), a connection landing mid-browse
+keeps the user's highlighted row, a click that picks nothing (an error row, a folder
+heading) never steals the arrows (`can_focus = False`, the palette's own trick), and
+the modal menu fits its own children (`max-height: 16` → `18` — the 3-row bordered
+search Input had pushed the 8-row list over the menu's border, so the scroll-follow
+window counted rows the user couldn't cleanly see and the highlight looked one row
+short of the list).
 
 
 ## Commands
@@ -59,15 +74,15 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
-| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search, per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
-| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json`, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` + Ollama `POST {origin}/api/show` |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search and a gather that runs every connection in parallel (rows land per completion, caps collected per model), arrows that wrap the list ends with the window following (`_move_highlight`, shared with `/sessions`), per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
+| `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json` — thinking picks and discovered caps share one dict entry per connection+model, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` (raw `data[]` entries) + `model_caps` (context/pricing extraction) + Ollama `POST {origin}/api/show` (thinking levels + `_show_context_length`: `num_ctx`, else the trained max) |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar`, the footer's context gauge) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
-| `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
 | `README.md` | User-facing run instructions + key table |
@@ -85,14 +100,27 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   sessions resume across restarts) and on the QoL passes (palette arrows + Tab completion,
   `/cd` moves the session — `monkeypatch.chdir` restores the process cwd — the last model
   returns on a fresh boot and `/new`, the `/models` search filters as you type, the
-  `/thinking` menu with its generic fallback, Shift+Tab staying dead, the `/context` rows,
+  gather running connections in parallel (a hung first connection never freezes the
+  healthy one's rows — the fast model lists while the slow hangs, rows land in
+  completion order, a landing mid-browse keeps the user's highlighted row in view,
+  the arrows wrap the list ends with the window tracking the wrap — and a
+  click that picks nothing never steals the arrows from the search, and the modal
+  menu actually fitting its own list — the menu's max-height covers label + the 3-row
+  bordered Input + the list, or the clamped list paints over the menu's border and
+  the follow window falls one row short of the visible rows), the
+  `/thinking` menu with its generic fallback, Shift+Tab staying
+  dead, the `/context` rows,
   the working bar shown mid-stream and hidden after (its phrase rendered beside the
   diamond), the footer restoring from the file
   across a restart, the `/sessions` menu (the current folder's group first and marked,
   a cross-folder pick chdirs and resumes — search filters, Escape keeps the session, the
   current session is a no-op, a streaming response refuses the switch), the footer's
   context bar (the last request's size, rendered region order, reset on `/new` and
-  restore on resume), select-to-copy with its plain-click no-op, and toasts docking
+  restore on resume), a caps-driven footer (the pick caches the gather's context limit
+  and prices, the gauge runs `28k/16k` red, usage records `costUsd`, both restore on
+  a fresh boot, an unpriced provider renders `—`, an Ollama context-only show payload
+  opens no thinking menu but caches its limit), select-to-copy with its plain-click
+  no-op, and toasts docking
   top-right), and on the skills pass (the title/description/path index in the system
   prompt and absent with no skills, a mid-text `/skill:<name>` token appending the
   user's text then the skill's content before one response, the command-with-args and
@@ -115,16 +143,20 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   (Authorization only with a key, `tools`/`reasoning_effort` only when sent) — plus
   `reasoning_effort`'s remembered-pick mapping and the connections storage
   (`save_connection` dedupe, `load_spinner_texts` surviving every broken file,
-  `fetch_models`/`fetch_reasoning_levels` reading only real metadata, the model-pref
+  `fetch_models`/`fetch_reasoning_levels` reading only real metadata (`model_caps`
+  parsing the provider spellings, the show payload's context preferring `num_ctx` over
+  the trained max), the model-pref (thinking picks and caps merging into one entry)
   and last-model round trips). The escape-abort test holds the stream open on an
   event instead of racing a timed fake stream — `pilot.press`/`pause` wait for CPU
   idle, which a 20ms-cadence stream can starve until it ends.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
 - `uv.lock`, `.venv/` — generated. Never hand-edit; `.venv/` is gitignored.
 - `~/.pebble/` — the global home (created at startup, one install serves every folder; the
-  old cwd-relative `user/` is gone): saved connections, per-model thinking-level picks,
-  the last picked model, and the working bar's phrases (`connections.json`,
-  `model_prefs.json`, `last_model.json`, `spinner_texts.json`),
+  old cwd-relative `user/` is gone): saved connections, per-model thinking-level picks
+  and discovered caps (context limit, per-token prices — one dict entry per
+  connection+model in `model_prefs.json`), the last picked model, and the working bar's
+  phrases (`connections.json`, `model_prefs.json`, `last_model.json`,
+  `spinner_texts.json`),
   `skills/` — one folder per skill (a `SKILL.md` plus optional scripts/references/assets;
   the folder is created at startup, skills load from it then),
   and `sessions/` — one append-only JSONL file per session, organized by working directory.
@@ -276,10 +308,51 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   `/models` pick; startup restores the resumed session's pick first, else the last-used one
   (only while its connection still exists); `/new` re-applies the remembered couple. The
   thinking half needs no extra storage — it is the per-model pref `current_effort()` reads.
+- **A modal menu must fit its own children**: `#menu`'s `max-height` covers its real
+  content — border 2 + padding 2 + label+margin 2 + the **3-row** bordered search
+  `Input` (+margin) 4 + the 8-row list = 18. At 16 the menu clamped: the list's layout
+  budget shrank while its painted region spilled over the menu's padding and border, so
+  the scroll-follow window counted rows the user couldn't cleanly see — the highlight
+  looked one row short of the window. `test_the_modal_fits_its_own_list` pins that the
+  list's region lives inside the menu's box. When a picker's window math misbehaves,
+  measure the painted regions first — CSS overflow beats compositor theories.
 - **The models menu is type-first**: the search `Input` is focused on mount (typing filters
   immediately — no click), ↑/↓ are screen bindings routed to the list, Enter on the Input
-  picks the highlighted row. The filter survives the gather: the worker's final row lands
-  in `_refresh_options` — so a filter typed mid-gather re-applies when models arrive.
+  picks the highlighted row. **A click never steals the arrows**: the list is
+  `can_focus = False` (the palette's own trick) — clicking a non-picking spot (an error
+  row, a folder heading) used to focus the OptionList, whose own ↑/↓ bindings then
+  bypassed `_move_highlight` and its re-sync scroll.
+  **The arrows wrap, and the window follows**: ↑/↓ go through
+  `_move_highlight` (shared with `/sessions`) — one enabled row per press, wrapping
+  around the ends (deliberate: the original "wrap flings me to the bottom" complaint
+  was really the follow-scroll dying on a menu that didn't fit its own list — see the
+  menu-fit invariant); every press also
+  re-scrolls to the highlight, so the view can never drift off it. The gather runs every
+  connection in parallel
+  (`asyncio.as_completed` over one task per connection, each with its own
+  `GATHER_TIMEOUT`) and calls `_refresh_options` as each lands — a hung endpoint never
+  freezes the healthy ones, and a filter typed mid-gather re-applies to every landing.
+  **A landing must not move the user's row**: `_refresh_options` remembers the
+  highlighted `(model, conn)` before the rebuild and restores it when it survives
+  (a landing only appends rows) — `clear_options()` zeroes scroll and highlight, and
+  resetting to 0 mid-browse left the highlighted row and the visible window
+  disagreeing. Only a rebuild that drops the row (a filter) starts at the top.
+  Rows land in completion order, and each pick dismisses `(model, conn, caps)` — the
+  caps the gather found in `data[]` (context length, per-token prices), riding the pick
+  to the app. `test_gather_runs_connections_in_parallel` pins the freeze fix,
+  `test_a_landing_mid_browse_keeps_the_highlighted_row` the position,
+  `test_arrows_wrap_and_the_window_follows` the wrap, and
+  `test_a_click_that_picks_nothing_keeps_the_arrows_on_the_search` the focus.
+- **Caps are discovered once, cached forever, read at render time**: `fetch_models`
+  returns raw `data[]` entries and `model_caps` extracts `contextLength` +
+  `promptPrice`/`completionPrice` wherever the provider put them; Ollama's `/api/show`
+  (via `fetch_reasoning_levels`, one call for thinking and context both) yields
+  `num_ctx` when the user set it, else the trained max — a context-only payload
+  (`{}`, no `values`) opens no thinking menu but still caches its limit. All of it
+  merges into the model's `model_prefs.json` entry (a dict — the thinking pick and the
+  caps share it; old scalar entries migrate, never lost), saved at pick time in
+  `_models_flow`/`_resolve_model_levels`. `refresh_status` reads the cache each render
+  — no network round-trip, and a stale cache only refreshes on the next pick.
 - **The working bar is one persistent widget, owned by the current response**:
   `start_response` picks a random phrase from `~/.pebble/spinner_texts.json` (seeded with
   defaults on first launch; a missing, corrupt, or emptied file falls back to them, never
@@ -344,13 +417,20 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   in-flight reply into the wrong file.
   `test_sessions_menu_resumes_across_folders` pins the flow.
 - **The footer's context bar is the API's own count**: the last `usage` entry's
-  `promptTokens` (`last_prompt_tokens`, not the running sum) against a 500k peg
-  (`CONTEXT_LIMIT`; shortcut: per-model limits when providers expose them), blue under
-  half / amber under 80% / red past it so the bar says when to `/new`. Unknown before a
+  `promptTokens` (`last_prompt_tokens`, not the running sum) against the model's
+  discovered limit (`CONTEXT_LIMIT` = 500k only when the provider exposes none), blue
+  under half / amber under 80% / red past it so the bar says when to `/new` — a 16k
+  model at 28k reads `28k/16k` red, not calm blue against a fake peg. Unknown before a
   session's first reply renders `—`, never a fake 0; restored on resume, reset on `/new`.
+  The cost cell beside it is the session's priced spend — `_record_usage` prices each
+  leg from the cached per-token prices and records it as `costUsd` on the `usage` entry
+  (`usage_totals` sums it back on resume); a provider without prices (Ollama) renders
+  `—`, never a misleading `$0.00`.
   OptionList prompts are markup-parsed — the sessions menu runs every title and path
   through `plain()` (`test_footer_context_bar_tracks_the_last_request` pins value, order,
-  reset; `test_context_bar_fills_and_warns_by_load` the thresholds).
+  reset; `test_context_bar_fills_and_warns_by_load` the thresholds; and
+  `test_model_caps_drive_the_gauge_cost_and_resume` the real limit, the real dollars,
+  and their restore).
 - **The version bumps every pass**: `__version__` in `src/pebble/__init__.py` is the
   single source — the banner renders it, pyproject declares `dynamic = ["version"]` and
   reads it via `[tool.hatch.version]`, and `uv sync` refreshes uv.lock and the

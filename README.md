@@ -62,7 +62,7 @@ into every folder, sessions are kept per folder.
 | command | does |
 |---|---|
 | `/connect` | pick a provider profile (Ollama prefills `https://ollama.com/v1`), enter URL + key, save the connection |
-| `/models` | gather models from every connection and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
+| `/models` | gather models from every connection in parallel (a hung endpoint never delays the rest) and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
 | `/thinking` | pick the model's thinking level from the same menu the `/models` choice shows — the API's levels, or none/medium/high when unknown |
 | `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, skills, session, tools — sizes, counts, a share bar |
 | `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (a session's first prompt); picking one from another folder changes the working directory to match it |
@@ -82,12 +82,16 @@ while a spinning-diamond bar works above the editor — a random phrase each age
 (a fresh pick whenever the model loops through tool calls), from
 `~/.pebble/spinner_texts.json` (seeded with defaults on first launch; edit the file to
 customize). The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last
-reply's generation speed in tok/s — both restored on the next launch — and cost stays
-`$0.00` until providers expose prices by API. Between the usage and the working directory
+reply's generation speed in tok/s — both restored on the next launch — and shows the
+session's true cost in dollars when the provider exposes per-token prices in `/models`
+(Ollama exposes none, so its cell stays `—`). Between the usage and the working directory
 (the footer's right corner) sits a context gauge: a 10-cell bar of the last request's
-prompt tokens against a 500k-token peg, blue under half, amber under 80%, red past it —
-so the bar itself says when to `/new`. shortcut: the 500k peg applies to every model —
-per-model limits when providers expose them. The thinking level each request sends is the model's remembered pick (from
+prompt tokens against the model's discovered limit — Ollama's `num_ctx` (else the trained
+max), or the `context_length`/`max_model_len` the cloud providers put in `/models` — blue
+under half, amber under 80%, red past it, so the bar itself says when to `/new`; models
+whose provider exposes nothing fall back to a 500k peg. Caps and prices are cached per
+model in `~/.pebble/model_prefs.json` at pick time, so the gauge and the cost restore on
+resume without a network round-trip. The thinking level each request sends is the model's remembered pick (from
 the `/models` or `/thinking` menu), else the connection's default.
 
 Selecting text with the mouse copies it to the clipboard on release; a two-second toast
