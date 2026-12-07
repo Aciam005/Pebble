@@ -20,10 +20,13 @@ from pebble.connections import (
     fetch_reasoning_levels,
     load_connections,
     load_last_model,
+    load_model_caps,
     load_model_reasoning,
     load_spinner_texts,
+    model_caps,
     save_connection,
     save_last_model,
+    save_model_caps,
     save_model_reasoning,
     show_url,
 )
@@ -259,6 +262,11 @@ def test_context_bar_fills_and_warns_by_load():
     assert "#f26d6d" in context_bar(400_000)  # red ≥ 80%
     over = context_bar(600_000)
     assert over.count("█") == 10 and "░" not in over  # capped at the peg
+    # a real model limit replaces the peg — 28k against a 16k model is red now
+    tight = context_bar(28_000, 16_384)
+    assert "#f26d6d" in tight and "28k/16k" in tight
+    assert context_bar(600_000, 16_384).count("█") == 10  # capped at the model's limit
+    assert context_bar(4_000, 16_384).endswith("4k/16k")  # blue under half of the real limit
 
 
 def test_user_dir_defaults_to_the_global_home():
@@ -298,6 +306,63 @@ async def test_footer_context_bar_tracks_the_last_request(tmp_path, monkeypatch)
         await pilot.pause()
         assert app.ctx_tokens is None  # a fresh session has served nothing
         assert "—" in str(bar.content)
+
+
+async def test_model_caps_drive_the_gauge_cost_and_resume(tmp_path, monkeypatch):
+    # a priced, limited model: the gather's data[] entry carries caps, the
+    # pick caches them, the gauge follows the real limit, usage prices into
+    # real dollars, and both restore from the files on a fresh boot
+    monkeypatch.setattr(
+        "pebble.screens.fetch_models",
+        lambda conn: [{
+            "id": "qwen3:8b",
+            "context_length": 16_384,
+            "pricing": {"prompt": "2.5e-6", "completion": "1e-5"},
+        }],
+    )
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", "Hello there."),
+                ("usage", {"prompt_tokens": 28_000, "completion_tokens": 2_000}),
+            ]
+        ),
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://openrouter.example/v1", "k")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        await pilot.press("enter")  # pick qwen3:8b — caps ride the pick into model_prefs
+        await app.workers.wait_for_complete()
+
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        # 28k against a 16k model: red and over, not calm blue against a 500k peg
+        bar = app.query_one(".ctx", Static)
+        assert "28k/16k" in str(bar.content) and "#f26d6d" in str(bar.content)
+        # real prices: 28k×$2.5e-6 + 2k×$1e-5 = $0.09
+        stats = app.query_one("#status", StatusBar).last_stats
+        assert "$0.09" in stats
+        usage_entry = next(e for e in reversed(app.session.entries) if e["type"] == "usage")
+        assert usage_entry["costUsd"] == 0.09  # recorded per leg
+
+    # a fresh boot: the session restores the spend, the prefs the caps
+    resumed = PebbleApp(user_dir=user_dir)
+    async with resumed.run_test() as pilot:
+        assert resumed.model == "qwen3:8b"  # the pick returns with the session
+        assert resumed.cost_usd == 0.09
+        stats = resumed.query_one("#status", StatusBar).last_stats
+        assert "$0.09" in stats
+        assert "28k/16k" in str(resumed.query_one(".ctx", Static).content)
 
 
 async def test_prompt_without_a_model_is_rejected(tmp_path):
@@ -364,7 +429,7 @@ async def test_connect_ollama_profile_prefills_the_cloud_url(tmp_path):
 
 
 async def test_models_menu_gathers_and_picks_from_all_connections(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b", "qwen3:8b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}, {"id": "qwen3:8b"}])
     user_dir = tmp_path / "user"
     user_dir.mkdir()
     save_connection(user_dir, "http://localhost:11434/v1", "")
@@ -413,7 +478,7 @@ async def test_models_menu_shows_connection_errors_in_the_list(tmp_path, monkeyp
 async def test_models_menu_shows_a_timeout_error_row(tmp_path, monkeypatch):
     def slow(conn):
         time.sleep(0.3)
-        return ["never-listed"]
+        return [{"id": "never-listed"}]
 
     monkeypatch.setattr("pebble.screens.fetch_models", slow)
     monkeypatch.setattr("pebble.screens.GATHER_TIMEOUT", 0.1)
@@ -437,7 +502,7 @@ async def test_gather_survives_the_mount_race(tmp_path, monkeypatch):
     # regression: _gather used to check is_mounted, which stays False until the
     # mount completes — live, the worker's first tick could land there and the
     # menu died on "gathering…". Dismissal is the only valid stop signal.
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr(ModelsModal, "is_mounted", property(lambda self: False))
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -456,6 +521,201 @@ async def test_gather_survives_the_mount_race(tmp_path, monkeypatch):
         assert app.model == "gpt-oss:20b"
 
 
+async def test_gather_runs_connections_in_parallel(tmp_path, monkeypatch):
+    # regression: the gather looped sequentially — one hung connection froze
+    # every healthy one behind it for its whole GATHER_TIMEOUT. The slow
+    # connection is listed FIRST on purpose.
+    release = threading.Event()
+
+    def fake(conn):
+        if conn["name"] == "localhost:11434":
+            release.wait(10)  # hang until the test lets go — bounded, never a stuck test
+            return [{"id": "slow-model"}]
+        return [{"id": "fast-model"}]
+
+    monkeypatch.setattr("pebble.screens.fetch_models", fake)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    save_connection(user_dir, "https://fast.example.com/v1", "k")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        options = modal.query_one("#models", OptionList)
+
+        # the healthy connection's row lands while the slow one still hangs
+        for _ in range(200):
+            if any(
+                "fast-model" in str(options.get_option_at_index(i).prompt)
+                for i in range(options.option_count)
+            ):
+                break
+            await pilot.pause()
+        assert modal.rows == [("fast-model", app.connections[1])]
+        assert not modal.gather_worker.is_finished  # the slow one is still pending
+
+        release.set()
+        await app.workers.wait_for_complete([modal.gather_worker])
+        # completion order: the healthy endpoint never queued behind the hung one
+        assert modal.rows == [
+            ("fast-model", app.connections[1]),
+            ("slow-model", app.connections[0]),
+        ]
+
+
+async def test_a_landing_mid_browse_keeps_the_highlighted_row(tmp_path, monkeypatch):
+    # regression: the per-landing refresh used to rebuild via clear_options —
+    # scroll and highlight reset to 0, yanking a user browsing the fast rows
+    # back to the top the moment a slow connection landed (the highlighted row
+    # and the visible window disagreeing until the user re-arrived)
+    release = threading.Event()
+
+    def fake(conn):
+        if conn["name"] == "localhost:11434":
+            release.wait(10)  # hang until the test lets go — bounded, never a stuck test
+            return [{"id": "slow-model"}]
+        return [{"id": f"fast-{i}"} for i in range(12)]
+
+    monkeypatch.setattr("pebble.screens.fetch_models", fake)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    save_connection(user_dir, "https://fast.example.com/v1", "k")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        options = modal.query_one("#models", OptionList)
+        for _ in range(200):  # the fast rows land while the slow one hangs
+            if options.option_count and "fast-0" in str(options.get_option_at_index(0).prompt):
+                break
+            await pilot.pause()
+        for _ in range(8):
+            await pilot.press("down")
+        await pilot.pause()
+        assert options.highlighted == 8  # the user is mid-list
+
+        release.set()  # the slow connection lands mid-browse
+        await app.workers.wait_for_complete([modal.gather_worker])
+        await pilot.pause()
+        assert options.highlighted == 8  # the user's row survived the landing
+        # and the window still shows it — the highlight never slips below view
+        line = options._index_to_line[options.highlighted]
+        top = options.scroll_offset.y
+        assert top <= line < top + options.size.height
+
+
+async def test_arrows_wrap_and_the_window_follows(tmp_path, monkeypatch):
+    # ↑ at the top lands on the LAST model — the wrap is deliberate; what
+    # used to look like a wrap bug was the follow-scroll (the menu didn't
+    # fit its own list), so the pin is the wrap AND the window tracking it
+    monkeypatch.setattr(
+        "pebble.screens.fetch_models", lambda conn: [{"id": f"m{i:02}"} for i in range(30)]
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        options = modal.query_one("#models", OptionList)
+        assert options.highlighted == 0
+
+        await pilot.press("up")  # wraps to the bottom — and the window follows
+        await pilot.pause()
+        assert options.highlighted == 29
+        line = options._index_to_line[options.highlighted]
+        top = options.scroll_offset.y
+        assert top <= line < top + options.scrollable_content_region.height
+
+        await pilot.press("down")  # wraps back to the top
+        await pilot.pause()
+        assert options.highlighted == 0
+        assert options.scroll_offset.y == 0
+
+        for _ in range(29):  # walk to the bottom, one row per press
+            await pilot.press("down")
+        await pilot.pause()
+        assert options.highlighted == 29
+        await pilot.press("down")  # at the bottom: wraps to the top again
+        await pilot.pause()
+        assert options.highlighted == 0
+        assert options.scroll_offset.y == 0
+
+
+async def test_a_click_that_picks_nothing_keeps_the_arrows_on_the_search(tmp_path, monkeypatch):
+    # regression: the modal's OptionList was focusable — a click on a row that
+    # picks nothing (an error row; a folder heading in /sessions) handed the
+    # list the keyboard, and ↑/↓ became Textual's own wrap-around cursor
+    # actions, bypassing the clamp. The palette's can_focus = False keeps
+    # every click from stealing the arrows.
+    def boom(conn):
+        raise OSError("HTTP Error 404: Not Found")
+
+    monkeypatch.setattr("pebble.screens.fetch_models", boom)
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        search = modal.query_one("#search", Input)
+        assert app.focused is search
+
+        await pilot.click("#models", offset=(5, 0))  # the error row — disabled
+        assert app.screen is modal  # a disabled row picks nothing, the menu stays
+        assert app.focused is search  # and the click stole no focus
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+
+
+async def test_the_modal_fits_its_own_list(tmp_path, monkeypatch):
+    # regression: #menu's max-height (16) was smaller than its own content —
+    # label + margins + the 3-row bordered search Input + the 8-row list +
+    # border/padding = 18 — so the menu clamped: the list's last content row
+    # painted over the menu's padding and its border row over the menu's
+    # border. The follow window counted those rows as visible while the user
+    # saw the highlight sink into the border — "one row too short".
+    monkeypatch.setattr(
+        "pebble.screens.fetch_models", lambda conn: [{"id": f"m{i:02}"} for i in range(30)]
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "http://localhost:11434/v1", "")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/models")
+        await pilot.press("enter")
+        modal = app.screen
+        await app.workers.wait_for_complete([modal.gather_worker])
+        menu = modal.query_one("#menu")
+        options = modal.query_one("#models", OptionList)
+
+        # the whole list lives inside the menu's box — nothing paints over the border
+        assert options.region.y + options.region.height <= menu.region.y + menu.region.height - 1
+        # and the walk to the bottom keeps the highlight inside the real window
+        for _ in range(29):
+            await pilot.press("down")
+        await pilot.pause()
+        line = options._index_to_line[options.highlighted]
+        top = options.scroll_offset.y
+        assert top <= line < top + options.scrollable_content_region.height
+
+
 async def _open_ollama_models(pilot, app):
     """Shared setup: an Ollama connection is already saved; open /models and gather."""
     editor = app.query_one("#prompt", TextArea)
@@ -467,7 +727,7 @@ async def _open_ollama_models(pilot, app):
 
 
 async def test_ollama_pick_opens_the_thinking_menu_and_remembers_the_level(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr(
         "pebble.app.fetch_reasoning_levels",
         lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
@@ -486,11 +746,11 @@ async def test_ollama_pick_opens_the_thinking_menu_and_remembers_the_level(tmp_p
 
         assert app.model == "gpt-oss:20b"
         prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
-        assert prefs == {"https://ollama.com/v1|gpt-oss:20b": "medium"}
+        assert prefs == {"https://ollama.com/v1|gpt-oss:20b": {"thinking": "medium"}}
 
 
 async def test_thinking_menu_escape_keeps_the_model_default(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr(
         "pebble.app.fetch_reasoning_levels",
         lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
@@ -511,7 +771,7 @@ async def test_thinking_menu_escape_keeps_the_model_default(tmp_path, monkeypatc
 
 
 async def test_shift_tab_is_a_noop_after_a_model_pick(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr(
         "pebble.app.fetch_reasoning_levels",
         lambda conn, model: {"values": ["low", "medium", "high"], "default": "medium"},
@@ -536,7 +796,7 @@ async def test_shift_tab_is_a_noop_after_a_model_pick(tmp_path, monkeypatch):
 
 
 async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["clef:27b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "clef:27b"}])
     monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -552,6 +812,29 @@ async def test_model_without_thinking_metadata_skips_the_menu(tmp_path, monkeypa
         assert not (user_dir / "model_prefs.json").exists()
 
 
+async def test_ollama_pick_caches_the_show_context_length(tmp_path, monkeypatch):
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "clef:27b"}])
+    monkeypatch.setattr(
+        "pebble.app.fetch_reasoning_levels",
+        lambda conn, model: {"contextLength": 32_768},  # context only — no thinking values
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_connection(user_dir, "https://ollama.com/v1", "", profile="ollama")
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        await _open_ollama_models(pilot, app)
+        await pilot.press("enter")  # pick clef:27b — a values-less payload opens no menu
+        await app.workers.wait_for_complete()
+
+        assert not isinstance(app.screen, ReasoningModal)
+        prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
+        assert prefs["https://ollama.com/v1|clef:27b"] == {"contextLength": 32768}
+        assert app.model_caps() == {"contextLength": 32768}
+        # Ollama exposes no prices: the cost cell stays —, never a fake $0.00
+        assert "tok/s  [dim]•[/]  —  [dim]•[/]" in app.query_one("#status", StatusBar).last_stats
+
+
 async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
     fetches = 0
 
@@ -560,7 +843,7 @@ async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
         fetches += 1
         return {"values": ["low", "medium", "high"], "default": "medium"}
 
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr("pebble.app.fetch_reasoning_levels", fake_levels)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -586,7 +869,7 @@ async def test_thinking_command_opens_the_levels_menu(tmp_path, monkeypatch):
 
 
 async def test_thinking_command_falls_back_to_generic_levels(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["clef:27b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "clef:27b"}])
     monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -607,7 +890,7 @@ async def test_thinking_command_falls_back_to_generic_levels(tmp_path, monkeypat
         await app.workers.wait_for_complete()
 
         prefs = json.loads((user_dir / "model_prefs.json").read_text(encoding="utf-8"))
-        assert prefs == {"https://ollama.com/v1|clef:27b": "none"}
+        assert prefs == {"https://ollama.com/v1|clef:27b": {"thinking": "none"}}
         last = app.session.entries[-1]
         assert last["type"] == "thinking" and last["level"] == "none"  # recorded
         assert "think-0" in editor.classes  # the border follows the pick
@@ -617,7 +900,7 @@ async def test_thinking_levels_survive_fetch_errors_and_boolean_false_picks(tmp_
     def boom(conn, model):
         raise OSError("offline")
 
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["bool-model"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "bool-model"}])
     monkeypatch.setattr("pebble.app.fetch_reasoning_levels", boom)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -797,9 +1080,9 @@ def test_tool_entries_group_into_openai_messages():
 def test_usage_totals_sums_tokens_and_keeps_the_last_speed(tmp_path):
     session = Session.create(tmp_path / "user", tmp_path)
     session.append("usage", promptTokens=5, completionTokens=2, tokPerSec=10.0)
-    session.append("usage", promptTokens=1, completionTokens=1)  # no speed measured
-    session.append("usage", promptTokens=3, completionTokens=4, tokPerSec=12.5)
-    assert session.usage_totals() == (9, 7, 12.5)
+    session.append("usage", promptTokens=1, completionTokens=1)  # no speed, no price
+    session.append("usage", promptTokens=3, completionTokens=4, tokPerSec=12.5, costUsd=0.25)
+    assert session.usage_totals() == (9, 7, 12.5, 0.25)  # cost sums like the tokens
 
 
 def test_last_prompt_tokens_is_the_last_request_not_the_sum(tmp_path):
@@ -1584,7 +1867,7 @@ async def test_sessions_refused_while_a_response_streams(tmp_path, monkeypatch):
 
 
 async def test_last_model_returns_on_startup_and_new(tmp_path, monkeypatch):
-    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b"])
+    monkeypatch.setattr("pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}])
     monkeypatch.setattr("pebble.app.fetch_reasoning_levels", lambda conn, model: None)
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -1615,7 +1898,7 @@ async def test_last_model_returns_on_startup_and_new(tmp_path, monkeypatch):
 
 async def test_models_search_filters_as_you_type(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "pebble.screens.fetch_models", lambda conn: ["gpt-oss:20b", "qwen3:8b"]
+        "pebble.screens.fetch_models", lambda conn: [{"id": "gpt-oss:20b"}, {"id": "qwen3:8b"}]
     )
     user_dir = tmp_path / "user"
     user_dir.mkdir()
@@ -1915,10 +2198,22 @@ def test_fetch_models_lists_ids_and_derives_the_show_url(monkeypatch):
 
     monkeypatch.setattr("pebble.connections.urllib.request.urlopen", fake_urlopen)
     conn = {"api_url": "https://ollama.com/v1/", "api_key": "k"}
-    assert fetch_models(conn) == ["m1", "m2"]
+    assert fetch_models(conn) == [{"id": "m1"}, {"id": "m2"}]  # raw entries — caps live inside
     assert requests[0].full_url == "https://ollama.com/v1/models"  # trailing slash gone
     assert requests[0].get_header("Authorization") == "Bearer k"
     assert show_url(conn) == "https://ollama.com/api/show"  # …/v1 → origin + /api
+
+
+def test_model_caps_reads_the_provider_spellings():
+    # OpenRouter embeds context_length and per-token prices (string numbers)
+    assert model_caps(
+        {"id": "m", "context_length": 16384, "pricing": {"prompt": "2.5e-6", "completion": "1e-5"}}
+    ) == {"contextLength": 16384, "promptPrice": 2.5e-6, "completionPrice": 1e-5}
+    # vLLM/LiteLLM spell the limit max_model_len; garbage pricing never blocks
+    assert model_caps({"id": "m", "max_model_len": 8192, "pricing": {"prompt": "free"}}) == {
+        "contextLength": 8192
+    }
+    assert model_caps({"id": "m"}) == {}  # a bare OpenAI entry: nothing discoverable
 
 
 def test_fetch_reasoning_levels_reads_only_real_metadata(monkeypatch):
@@ -1933,10 +2228,10 @@ def test_fetch_reasoning_levels_reads_only_real_metadata(monkeypatch):
     conn = {"api_url": "https://ollama.com/v1", "api_key": "k"}
 
     responses.append(json.dumps({"thinking": {"values": [False]}}))
-    assert fetch_reasoning_levels(conn, "m") is None  # explicitly unsupported
+    assert fetch_reasoning_levels(conn, "m") == {}  # explicitly unsupported
 
     responses.append(json.dumps({}))
-    assert fetch_reasoning_levels(conn, "m") is None  # no thinking metadata
+    assert fetch_reasoning_levels(conn, "m") == {}  # no metadata at all
 
     responses.append(json.dumps({"thinking": {"values": ["low", "high"], "default": "low"}}))
     assert fetch_reasoning_levels(conn, "m") == {
@@ -1948,12 +2243,66 @@ def test_fetch_reasoning_levels_reads_only_real_metadata(monkeypatch):
     assert requests[-1].get_header("Authorization") == "Bearer k"
 
 
+def test_show_payload_context_length_prefers_num_ctx(monkeypatch):
+    responses = []
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse([responses.pop(0).encode("utf-8")])
+
+    monkeypatch.setattr("pebble.connections.urllib.request.urlopen", fake_urlopen)
+    conn = {"api_url": "https://ollama.com/v1", "api_key": "k"}
+
+    # the num_ctx the user set wins over the trained maximum — it is the real window
+    responses.append(json.dumps({
+        "parameters": {"num_ctx": "8192"},
+        "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+    }))
+    assert fetch_reasoning_levels(conn, "m") == {"contextLength": 8192}
+
+    # newer Ollama sends parameters as the raw PARAMETER block
+    responses.append(json.dumps({
+        "parameters": "stop <|im_end|>\nnum_ctx 4096\n",
+        "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+    }))
+    assert fetch_reasoning_levels(conn, "m") == {"contextLength": 4096}
+
+    # no num_ctx: the model's trained maximum stands in
+    responses.append(json.dumps({
+        "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+    }))
+    assert fetch_reasoning_levels(conn, "m") == {"contextLength": 131072}
+
+    # thinking metadata rides along in the same dict — one HTTP call, both caps
+    responses.append(json.dumps({
+        "thinking": {"values": ["low", "high"], "default": "low"},
+        "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+    }))
+    assert fetch_reasoning_levels(conn, "m") == {
+        "values": ["low", "high"],
+        "default": "low",
+        "contextLength": 131072,
+    }
+
+
 def test_model_prefs_and_last_model_round_trip(tmp_path):
     save_model_reasoning(tmp_path, "https://a.com/v1", "m", "high")
     save_model_reasoning(tmp_path, "https://b.com/v1", "m", False)
     assert load_model_reasoning(tmp_path, "https://a.com/v1", "m") == "high"
     assert load_model_reasoning(tmp_path, "https://b.com/v1", "m") is False
     assert load_model_reasoning(tmp_path, "https://a.com/v1", "other") is None
+
+    # caps share the entry: merge in, never clobber the thinking pick
+    save_model_caps(tmp_path, "https://a.com/v1", "m", {"contextLength": 8192})
+    save_model_caps(tmp_path, "https://a.com/v1", "m", {"promptPrice": 2.5e-6})
+    assert load_model_reasoning(tmp_path, "https://a.com/v1", "m") == "high"  # untouched
+    assert load_model_caps(tmp_path, "https://a.com/v1", "m") == {
+        "contextLength": 8192,
+        "promptPrice": 2.5e-6,
+    }
+    # an old scalar entry (a pre-caps thinking pick) migrates, never lost
+    save_model_caps(tmp_path, "https://b.com/v1", "m", {"contextLength": 4096})
+    assert load_model_reasoning(tmp_path, "https://b.com/v1", "m") is False
+    assert load_model_caps(tmp_path, "https://b.com/v1", "m") == {"contextLength": 4096}
 
     save_last_model(tmp_path, "https://a.com/v1", "m")
     assert load_last_model(tmp_path) == {"connection": "https://a.com/v1", "model": "m"}

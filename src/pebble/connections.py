@@ -12,6 +12,7 @@ Ollama prefills its cloud URL and exposes per-model thinking levels via
 from __future__ import annotations
 
 import json
+import re
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -96,13 +97,36 @@ def load_spinner_texts(user_dir: Path) -> list[str]:
     return list(SPINNER_TEXTS)
 
 
-def fetch_models(conn: dict) -> list[str]:
-    """GET {base}/models — the OpenAI-compatible model list. Blocking: run in a worker."""
+def fetch_models(conn: dict) -> list[dict]:
+    """GET {base}/models — the OpenAI-compatible model list, raw data[] entries:
+    an "id" plus whatever caps the provider embeds (context length, pricing).
+    Blocking: run in a worker."""
     headers = {"Authorization": f"Bearer {conn['api_key']}"} if conn.get("api_key") else {}
     req = urllib.request.Request(conn["api_url"].rstrip("/") + "/models", headers=headers)
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return [m["id"] for m in data["data"]]
+    return data["data"]
+
+
+CAP_KEYS = ("contextLength", "promptPrice", "completionPrice")
+
+
+def model_caps(entry: dict) -> dict:
+    """A /models entry's context limit and per-token prices — OpenRouter,
+    LiteLLM and vLLM put them inside data[] (context_length / max_model_len,
+    pricing.prompt / pricing.completion); a bare {id} entry yields {}."""
+    caps: dict = {}
+    context = entry.get("context_length") or entry.get("max_model_len")
+    if isinstance(context, int) and context > 0:
+        caps["contextLength"] = context
+    pricing = entry.get("pricing")
+    if isinstance(pricing, dict):
+        for key, field in (("promptPrice", "prompt"), ("completionPrice", "completion")):
+            try:
+                caps[key] = float(pricing.get(field))
+            except (TypeError, ValueError):
+                continue  # missing or non-numeric — unknown stays unknown
+    return caps
 
 
 def show_url(conn: dict) -> str:
@@ -112,9 +136,31 @@ def show_url(conn: dict) -> str:
     return f"{parts.scheme}://{parts.netloc}/api/show"
 
 
-def fetch_reasoning_levels(conn: dict, model: str) -> dict | None:
-    """POST {origin}/api/show — the thinking levels a model supports, or None when it
-    has no thinking metadata. Blocking: run in a worker."""
+def _show_context_length(show: dict) -> int | None:
+    """Ollama's context window: the num_ctx the user set, else the model's
+    trained maximum (model_info["<arch>.context_length"]).
+    shortcut: an unset num_ctx leaves Ollama's runtime default (~4096)
+    undiscoverable via API — the trained max stands in for it."""
+    params = show.get("parameters")
+    if isinstance(params, dict):
+        try:
+            return int(params["num_ctx"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    elif isinstance(params, str):  # newer Ollama sends the raw PARAMETER block
+        found = re.search(r"num_ctx\s+(\d+)", params)
+        if found:
+            return int(found.group(1))
+    info = show.get("model_info") or {}
+    arch = info.get("general.architecture")
+    context = info.get(f"{arch}.context_length") if arch else None
+    return context if isinstance(context, int) else None
+
+
+def fetch_reasoning_levels(conn: dict, model: str) -> dict:
+    """POST {origin}/api/show — everything the payload offers: thinking levels
+    ({"values", "default"}) and the context length, {} when the model exposes
+    neither. One call, both caps. Blocking: run in a worker."""
     headers = {"Content-Type": "application/json"}
     if conn.get("api_key"):
         headers["Authorization"] = f"Bearer {conn['api_key']}"
@@ -123,11 +169,16 @@ def fetch_reasoning_levels(conn: dict, model: str) -> dict | None:
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    out: dict = {}
     thinking = data.get("thinking")
     values = (thinking or {}).get("values")
-    if not values or values == [False]:  # omitted, or explicitly unsupported
-        return None
-    return {"values": values, "default": thinking.get("default")}
+    if values and values != [False]:  # omitted, or explicitly unsupported
+        out["values"] = values
+        out["default"] = thinking.get("default")
+    context = _show_context_length(data)
+    if context:
+        out["contextLength"] = context
+    return out
 
 
 def level_name(value: object) -> str:
@@ -146,15 +197,51 @@ def load_model_prefs(user_dir: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _pref_entry(prefs: dict, key: str) -> dict:
+    """The prefs entry at key as a mutable dict — an old scalar value (a
+    pre-caps thinking pick) migrates under "thinking" so nothing is lost."""
+    entry = prefs.get(key)
+    if isinstance(entry, dict):
+        return dict(entry)
+    return {"thinking": entry} if entry is not None else {}
+
+
 def load_model_reasoning(user_dir: Path, api_url: str, model: str) -> object | None:
-    return load_model_prefs(user_dir).get(f"{api_url}|{model}")
+    value = load_model_prefs(user_dir).get(f"{api_url}|{model}")
+    return value.get("thinking") if isinstance(value, dict) else value
 
 
 def save_model_reasoning(user_dir: Path, api_url: str, model: str, level: object) -> None:
     """Remember a thinking-level pick per connection + model (model IDs collide
-    across providers)."""
+    across providers). The entry is a dict — caps keys survive the write."""
     prefs = load_model_prefs(user_dir)
-    prefs[f"{api_url}|{model}"] = level
+    key = f"{api_url}|{model}"
+    entry = _pref_entry(prefs, key)
+    entry["thinking"] = level
+    prefs[key] = entry
+    model_prefs_path(user_dir).write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+
+
+def load_model_caps(user_dir: Path, api_url: str, model: str) -> dict:
+    """A model's cached capabilities (context length, per-token prices),
+    discovered at pick time — the footer reads them without a network trip.
+    Old scalar entries (thinking-only) hold none."""
+    value = load_model_prefs(user_dir).get(f"{api_url}|{model}")
+    if isinstance(value, dict):
+        return {k: value[k] for k in CAP_KEYS if k in value}
+    return {}
+
+
+def save_model_caps(user_dir: Path, api_url: str, model: str, caps: dict) -> None:
+    """Merge a model's discovered capabilities into its prefs entry — the
+    thinking pick and the caps share one entry per (connection, model)."""
+    if not caps:
+        return
+    prefs = load_model_prefs(user_dir)
+    key = f"{api_url}|{model}"
+    entry = _pref_entry(prefs, key)
+    entry.update(caps)
+    prefs[key] = entry
     model_prefs_path(user_dir).write_text(json.dumps(prefs, indent=2), encoding="utf-8")
 
 

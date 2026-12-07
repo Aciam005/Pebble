@@ -98,7 +98,11 @@ ModalScreen {
 #menu {
     width: 64;
     height: auto;
-    max-height: 16;
+    /* must fit the menu's own children: border 2 + padding 2 + label 2 +
+    the 3-row bordered Input 4 + the 8-row list = 18. At 16 the menu clamped,
+    the list's layout budget (6) disagreed with its painted region (8), and
+    the scroll-follow window fell one row short of the rows on screen. */
+    max-height: 18;
     border: tall #2a303b;
     background: #151a21;
     padding: 1 2;

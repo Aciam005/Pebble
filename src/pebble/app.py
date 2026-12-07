@@ -33,10 +33,12 @@ from .connections import (
     level_name,
     load_connections,
     load_last_model,
+    load_model_caps,
     load_model_reasoning,
     load_spinner_texts,
     save_connection,
     save_last_model,
+    save_model_caps,
     save_model_reasoning,
 )
 from .screens import (
@@ -51,6 +53,7 @@ from .session import Session, all_sessions, load_latest, path_entries
 from .skills import SKILL_TOKEN, load_skills, skills_prompt
 from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
+    CONTEXT_LIMIT,
     THINKING_LEVELS,
     Banner,
     PromptInput,
@@ -105,6 +108,7 @@ class PebbleApp(App[None]):
         self.session: Session | None = None  # created in on_mount (resume or fresh)
         self.tokens_in = 0  # session totals since /new
         self.tokens_out = 0
+        self.cost_usd = 0.0  # session spend since /new — priced models only
         self.tok_s: float | None = None  # last response's generation speed
         self.ctx_tokens: int | None = None  # last request's context size (footer bar)
         self._worker = None
@@ -161,7 +165,7 @@ class PebbleApp(App[None]):
         model pick comes back, the root-to-leaf path replays — the shared
         tail of on_mount and a session switch."""
         self.session = session
-        self.tokens_in, self.tokens_out, self.tok_s = session.usage_totals()
+        self.tokens_in, self.tokens_out, self.tok_s, self.cost_usd = session.usage_totals()
         self.ctx_tokens = session.last_prompt_tokens()
         self._restore_model()
         await self._replay()
@@ -214,7 +218,17 @@ class PebbleApp(App[None]):
         if transcript.follow:
             transcript.scroll_end(animate=False)
 
+    def model_caps(self) -> dict:
+        """The current model's cached capabilities (context length, per-token
+        prices), discovered at pick time and read from model_prefs at render
+        time — no network round-trip."""
+        if self.model and self.model_conn:
+            return load_model_caps(self.user_dir, self.model_conn["api_url"], self.model)
+        return {}
+
     def refresh_status(self) -> None:
+        caps = self.model_caps()
+        priced = "promptPrice" in caps or "completionPrice" in caps
         self.query_one("#status", StatusBar).render_stats(
             cwd=str(Path.cwd()),
             session=self.session.name if self.session else "—",
@@ -224,6 +238,9 @@ class PebbleApp(App[None]):
             tokens_out=self.tokens_out,
             tok_s=self.tok_s,
             ctx_tokens=self.ctx_tokens,
+            ctx_limit=caps.get("contextLength") or CONTEXT_LIMIT,
+            # unknown prices show —, never a fake $0.00
+            cost_usd=self.cost_usd if priced else None,
         )
 
     # -- input ------------------------------------------------------------
@@ -407,6 +424,7 @@ class PebbleApp(App[None]):
                 )
             self.tokens_in = 0
             self.tokens_out = 0
+            self.cost_usd = 0.0
             self.tok_s = None
             self.ctx_tokens = None
             self.apply_thinking_level()
@@ -486,22 +504,24 @@ class PebbleApp(App[None]):
         """Worker: pick one of the models gathered from every connection."""
         result = await self.push_screen_wait(ModelsModal(self.connections))
         if result is not None:
-            model, conn = result
+            model, conn, caps = result  # caps discovered in the gather, if any
             self.model = model
             self.model_conn = conn
             self.model_levels = None
             self.session.append("model", model=model, connection=conn["api_url"])
             save_last_model(self.user_dir, conn["api_url"], model)
+            save_model_caps(self.user_dir, conn["api_url"], model, caps)
             self.notify(f"model → {plain(model)} ({plain(conn['name'])})")
             levels = await self._resolve_model_levels(model, conn)
-            if levels:
+            if levels and levels.get("values"):  # a context-only payload opens no menu
                 await self._pick_reasoning_level(model, conn, levels)
             self.refresh_status()
         self.query_one("#prompt", PromptInput).focus()
 
     async def _resolve_model_levels(self, model: str, conn: dict) -> dict | None:
-        """Cached /api/show thinking metadata for (model, conn), fetched once
-        when the profile supports /api/show; None when unsupported or unreachable."""
+        """Cached /api/show metadata for (model, conn), fetched once when the
+        profile supports /api/show; None when unsupported or unreachable. The
+        context length rides along and lands in the caps cache either way."""
         if self.model_levels:
             return self.model_levels
         if not PROFILES.get(conn.get("profile", "custom"), {}).get("show"):
@@ -511,6 +531,9 @@ class PebbleApp(App[None]):
         except (OSError, ValueError):  # unreachable / bad JSON — fetch_models' error set
             return None
         if levels:
+            context = levels.get("contextLength")
+            if context:
+                save_model_caps(self.user_dir, conn["api_url"], model, {"contextLength": context})
             self.model_levels = levels  # a later /thinking skips the fetch
         return levels or None
 
@@ -532,8 +555,9 @@ class PebbleApp(App[None]):
         unknown and the profile has an endpoint), else the generic
         none/medium/high; Enter remembers the pick, Escape keeps the current."""
         model, conn = self.model, self.model_conn
-        levels = await self._resolve_model_levels(model, conn) or {"values": THINKING_LEVELS}
-        pick = await self._pick_reasoning_level(model, conn, levels)
+        levels = await self._resolve_model_levels(model, conn) or {}
+        menu = levels if levels.get("values") else {"values": THINKING_LEVELS}
+        pick = await self._pick_reasoning_level(model, conn, menu)
         if pick is not None:
             self.session.append("thinking", level=pick)
             self.apply_thinking_level()
@@ -767,6 +791,18 @@ class PebbleApp(App[None]):
         shown = detail if len(detail) <= 48 else detail[:45] + "…"
         return f"{call['name']} · {shown}"
 
+    def _leg_cost(self, usage: dict) -> float | None:
+        """One leg's USD cost at the current model's cached per-token prices —
+        None when the provider exposes none (Ollama): unknown is rendered —,
+        never a fake $0.00."""
+        caps = self.model_caps()
+        p_in, p_out = caps.get("promptPrice"), caps.get("completionPrice")
+        if p_in is None and p_out is None:
+            return None
+        return (usage.get("prompt_tokens") or 0) * (p_in or 0) + (
+            usage.get("completion_tokens") or 0
+        ) * (p_out or 0)
+
     def _record_usage(self, usage: dict | None, gen_start: float | None) -> None:
         if not usage:
             return
@@ -779,11 +815,15 @@ class PebbleApp(App[None]):
             if elapsed > 0:
                 tok_s = usage["completion_tokens"] / elapsed
                 self.tok_s = tok_s
+        cost = self._leg_cost(usage)
+        if cost is not None:
+            self.cost_usd += cost
         self.session.append(  # the footer restores from these on resume
             "usage",
             promptTokens=usage.get("prompt_tokens"),
             completionTokens=usage.get("completion_tokens"),
             tokPerSec=None if tok_s is None else round(tok_s, 1),
+            costUsd=None if cost is None else round(cost, 8),
         )
 
     # -- mouse selection -----------------------------------------------------

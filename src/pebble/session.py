@@ -110,15 +110,16 @@ class Session:
         picks = [e for e in self.entries if e["type"] == "model"]
         return picks[-1] if picks else None
 
-    def usage_totals(self) -> tuple[int, int, float | None]:
-        """Token totals and the last response's speed, for the footer on
-        resume. shortcut: sums the whole file — fine while the tree has no
-        branching UI."""
+    def usage_totals(self) -> tuple[int, int, float | None, float]:
+        """Token totals, the last response's speed, and the session's priced
+        spend, for the footer on resume. shortcut: sums the whole file — fine
+        while the tree has no branching UI."""
         usage = [e for e in self.entries if e["type"] == "usage"]
         tokens_in = sum(e.get("promptTokens") or 0 for e in usage)
         tokens_out = sum(e.get("completionTokens") or 0 for e in usage)
         speeds = [e["tokPerSec"] for e in usage if e.get("tokPerSec")]
-        return tokens_in, tokens_out, speeds[-1] if speeds else None
+        cost = sum(e.get("costUsd") or 0 for e in usage)
+        return tokens_in, tokens_out, speeds[-1] if speeds else None, cost
 
     def last_prompt_tokens(self) -> int | None:
         """The context size of the last request served — the API's own
