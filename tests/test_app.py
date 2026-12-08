@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from pebble import __version__
-from pebble.app import COMMANDS, PebbleApp
+from pebble.app import COMMANDS, PebbleApp, workspace_files
 from pebble.chat import reasoning_effort, stream_chat
 from pebble.connections import (
     REASONING_EFFORT,
@@ -2126,6 +2126,281 @@ async def test_palette_auto_sizes_and_escapes_markup_across_viewports(tmp_path):
         await pilot.pause()
         assert palette.display is True
         assert palette.region.width == 48
+
+
+# -- @file palette + prompt history (↑/↓) --------------------------------------
+
+
+def test_workspace_files_skips_junk_sorts_and_caps(tmp_path):
+    for junk in (".venv/x.py", "node_modules/y.js", "__pycache__/z.pyc", ".git/HEAD"):
+        f = tmp_path / junk
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "b.py").write_text("x")
+    (tmp_path / "a.py").write_text("x")
+    # posix-relative, sorted, junk folders pruned
+    assert workspace_files(tmp_path) == ["a.py", "src/b.py"]
+    assert workspace_files(tmp_path, cap=1) == ["a.py"]
+
+
+async def test_at_token_lists_workspace_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for junk in (".venv/x.py", "node_modules/y.js", "__pycache__/z.pyc", ".git/HEAD"):
+        f = tmp_path / junk
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x")
+    (tmp_path / "src" / "screens.py").write_text("x")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("check @")  # load_text parks the cursor at (0, 0)…
+        editor.cursor_location = (0, len("check @"))  # …so place it where typing left it
+        await pilot.pause()  # Changed renders the palette, the walk worker starts
+        await app.workers.wait_for_complete()  # the index lands → re-render
+        await pilot.pause()
+        palette = app.query_one("#palette", OptionList)
+        assert palette.display and app._palette_mode == "file"
+        assert app._palette_names == ["src/app.py", "src/screens.py"]  # junk pruned
+
+        # an @ inside a word never triggers (emails stay text)
+        editor.load_text("mail me at foo@bar.com")
+        editor.cursor_location = (0, len("mail me at foo@bar.com"))
+        await pilot.pause()
+        assert palette.display is False
+
+
+async def test_at_token_filters_completes_in_place(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    for name in ("app.py", "map.py", "screens.py"):
+        (tmp_path / "src" / name).write_text("x")
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        yield ("content", "ok")
+        yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        editor.load_text("check @")
+        editor.cursor_location = (0, len("check @"))
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app._palette_names == ["src/app.py", "src/map.py", "src/screens.py"]
+
+        # typing past the @ filters as you go — the cursor rides the token
+        await pilot.press(*"sc")
+        await pilot.pause()
+        assert app._palette_names == ["src/screens.py"]
+
+        # Tab replaces the @token in place, cursor right after the path
+        await pilot.press("tab")
+        await pilot.pause()
+        assert editor.text == "check src/screens.py"
+        assert editor.cursor_location == (0, len("check src/screens.py"))
+        assert palette.display is False
+        await pilot.press("space", *"now")  # typing continues seamlessly
+        assert editor.text == "check src/screens.py now"
+
+        # Enter in file mode completes the token — it never sends
+        editor.load_text("fix @map")
+        editor.cursor_location = (0, len("fix @map"))
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == "fix src/map.py"
+        assert len(app.query(UserMessage)) == 0
+
+        # a click on a row completes the same way
+        editor.load_text("see @app")
+        editor.cursor_location = (0, len("see @app"))
+        await pilot.pause()
+        await pilot.click("#palette", offset=(2, 1))  # row 0, inside the border
+        await pilot.pause()
+        assert editor.text == "see src/app.py"
+        assert palette.display is False
+        assert app.focused is editor
+
+        # no match: Enter falls through and sends the prompt as typed
+        editor.load_text("see @zzz")
+        editor.cursor_location = (0, len("see @zzz"))
+        await pilot.pause()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert "see @zzz" in str(app.query_one(UserMessage).content)  # sent verbatim
+
+
+async def test_escape_dismisses_the_palette_and_keeps_the_draft(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        editor.load_text("check @app")
+        editor.cursor_location = (0, len("check @app"))
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert palette.display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert palette.display is False
+        assert editor.text == "check @app"  # the half-typed prompt survives
+        assert app.focused is editor
+
+        # command mode: Escape keeps the text too (it used to clear the editor)
+        editor.load_text("/mod")
+        await pilot.pause()
+        assert palette.display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert palette.display is False and editor.text == "/mod"
+
+        # nothing left to dismiss: Escape clears the editor
+        await pilot.press("escape")
+        await pilot.pause()
+        assert editor.text == ""
+
+
+async def test_file_index_follows_cd_and_tool_writes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x")
+    (tmp_path / "projects").mkdir()  # empty for now — its file lands after the first walk
+    calls = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append(1)
+        if len(calls) == 1:
+            yield ("tool_call", {"id": "call_1", "name": "write", "arguments": json.dumps(
+                {"path": str(tmp_path / "projects" / "made.py"), "content": "x"})})
+            yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+        else:
+            yield ("content", "done")
+            yield ("usage", {"prompt_tokens": 2, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("@")
+        editor.cursor_location = (0, 1)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app._palette_names == ["src/app.py"]
+
+        # /cd elsewhere: the trigger's cwd comparison rebuilds for the new folder
+        (tmp_path / "projects" / "web.js").write_text("x")
+        editor.load_text("/cd projects")
+        await pilot.press("enter")
+        await pilot.pause()
+        editor.load_text("@")
+        editor.cursor_location = (0, 1)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app._palette_names == ["web.js"]
+
+        # a write tool call invalidates the index — the next @ re-walks and sees it
+        editor.load_text("make it")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert app._file_index is None
+        editor.load_text("@")
+        editor.cursor_location = (0, 1)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app._palette_names == ["made.py", "web.js"]
+
+
+async def test_prompt_history_up_down_and_draft_restore(tmp_path, monkeypatch):
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        yield ("content", "ok")
+        yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("first ask")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        editor.load_text("second ask")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        editor.load_text("third")  # a fresh unsent draft
+        await pilot.pause()
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "second ask"  # newest first
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "first ask"
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "third"  # past the oldest: the stashed draft wraps back
+        await pilot.press("down")
+        await pilot.pause()
+        assert editor.text == "third"  # ↓ on the live draft: a plain cursor move
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "second ask"
+        await pilot.press("down")
+        await pilot.pause()
+        assert editor.text == "third"  # forward to the bottom: the draft, verbatim
+
+        # sending resets: ↑ recalls the just-sent prompt first
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "third"
+
+
+async def test_prompt_history_only_from_edge_lines(tmp_path, monkeypatch):
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        yield ("content", "ok")
+        yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("earlier")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        await pilot.press("down")  # ↓ on the live draft: nothing, no crash
+        assert editor.text == ""
+
+        editor.load_text("line1\nline2")  # a multiline draft
+        await pilot.pause()
+        editor.cursor_location = (1, 5)  # the LAST line
+        await pilot.press("up")
+        await pilot.pause()
+        assert editor.text == "line1\nline2"  # not history's key: the cursor moved
+        assert editor.cursor_location == (0, 5)
+
+        await pilot.press("up")  # now on the first line: history owns it
+        await pilot.pause()
+        assert editor.text == "earlier"
+        await pilot.press("down")  # past the only entry: the draft, verbatim
+        await pilot.pause()
+        assert editor.text == "line1\nline2"
+        assert editor.cursor_location == (1, 5)  # cursor at the end of the last line
 
 
 async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monkeypatch):

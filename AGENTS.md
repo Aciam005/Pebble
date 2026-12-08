@@ -74,7 +74,17 @@ replays its tool history — `_replay` joins each `tool_call`/`tool_result` pair
 keeps an aborted call cardless, exactly as it stayed live), `tool_result` entries
 record `secs` going forward so resumed cards show real durations (pre-secs files
 replay with the `0.0s` placeholder), and diffs stay UI-only — a replayed card carries
-result text, never a diff.
+result text, never a diff. Files pass: typing `@` anywhere in a prompt opens the same
+`#palette` overlay over workspace-relative paths under the cwd — `workspace_files`
+prunes `.git`/`.venv`/`node_modules`/`__pycache__` and the home's own folder, the index
+walks lazily off the loop thread on first trigger (`(indexing…)` meanwhile) and is
+invalidated by the trigger's cwd comparison (so `/cd` and a session switch rebuild it)
+plus `write`/`edit` tool calls — rows filter as you type (case-insensitive substring),
+and ↑/↓ + Tab/Enter (or a click) replace the `@token` in place with the cursor right
+after it, so typing continues seamlessly; with the palette closed, ↑/↓ on the editor's
+first/last line browse prior prompts from the session (the unsent draft stashed,
+restored verbatim at the bottom, `history_move`), and Escape dismisses the palette
+without clearing the editor — the draft survives, a second Escape clears it.
 
 
 ## Commands
@@ -90,14 +100,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), the `/name` command (a record-only label append; the footer cell reads the title), the resume replay of tool pairs (`_replay` joins tool_call/tool_result by callId into collapsed cards, `secs` recorded per result), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), the `/name` command (a record-only label append; the footer cell reads the title), the resume replay of tool pairs (`_replay` joins tool_call/tool_result by callId into collapsed cards, `secs` recorded per result), the @ file palette (`_file_palette` filters the lazily-walked index, `_complete_file` replaces the @token in place — Tab/Enter/click, cursor after the path; the trigger's cwd comparison plus write/edit calls invalidate the index), prompt history (`history_move`: ↑/↓ from the edge lines, the draft stashed and restored verbatim), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search and a gather that runs every connection in parallel (rows land per completion, caps collected per model), arrows that wrap the list ends with the window following (`_move_highlight`, shared with `/sessions`), per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json` — thinking picks and discovered caps share one dict entry per connection+model, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` (raw `data[]` entries) + `model_caps` (context/pricing extraction) + Ollama `POST {origin}/api/show` (thinking levels + `_show_context_length`: `num_ctx`, else the trained max) |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages — the nearest `compaction` entry is the walk's new root (its summary → one user message, entries above its `keptFrom` boundary stay in the file); `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar (a compaction's `tok` is the gauge until the next request); `cwd`/`title` read the record for the sessions menu (`title`: the newest `/name` label, else the first prompt), which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced; the session cell shows the session's title — a `/name` label or first prompt, arbitrary text, so `plain()` wraps it) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput` (↑/↓ hand off palette → history → cursor), `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced; the session cell shows the session's title — a `/name` label or first prompt, arbitrary text, so `plain()` wraps it) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
@@ -142,7 +152,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   user's text then the skill's content before one response, the command-with-args and
   bare forms with the args echoing like any prompt, an unknown skill a no-op, skills
   absent from the replay, and the palette
-  listing + completing `/skill:` commands). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
+  listing + completing `/skill:` commands), and on the files pass (the @ overlay listing
+  workspace files with junk and the home pruned, an @ inside a word never triggering,
+  the filter narrowing as you type, Tab/Enter/click replacing the @token in place with
+  the cursor after the path and Enter-on-no-match sending the prompt verbatim, Escape
+  dismissing without losing the draft, the index following `/cd` and re-walking after a
+  write tool, `workspace_files`' unit pass — pruning, posix sorting, the cap, and the
+  history loop: ↑/↓ cycling with the stashed draft restored at the bottom, the
+  edge-line gates keeping multiline cursor moves, and the reset after a send). They never touch a model or network: the chat tests monkeypatch `pebble.app.stream_chat`,
   the models/menu tests `fetch_models` / `fetch_reasoning_levels`, the same way. Tool
   coercion/validation/execution (`execute`'s `(result, diff)` return with the edit/write
   diffs, `_cap`'s last-200/32 KB + spool, `_bash`'s stop-event kill, the platform-named
@@ -200,8 +217,9 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   chunks is how words once glued together at seams ("reproduceit").
 - **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
   Escape stop / close menus, Ctrl+Q quit — while the command
-  palette is open, ↑/↓ move its suggestion and Tab completes it, and releasing a mouse
-  drag-selection copies it.
+  palette is open, ↑/↓ move its suggestion and Tab completes it; with it closed, ↑/↓ at
+  the editor's first/last line browse prompt history (the draft restored at the bottom),
+  and releasing a mouse drag-selection copies it.
 - **Binding actions are `action_*` methods**: a binding dispatches to the method named
   `action_<name>` — a plain method of the same name silently never runs. Shift+Tab was dead
   in the mock era this way (the binding is since gone); the palette's ↑/↓/Tab bindings on
@@ -362,6 +380,30 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   palette closed → keys delegate to `TextArea`'s own cursor actions, so the editor never
   loses its keys. `test_palette_arrows_and_tab_complete` and the palette UX tests pin
   both sides.
+- **The palette has two modes, one overlay**: `_palette_mode` is `"command"` or `"file"`,
+  and `_palette_names` stays the row-identity list for both — `palette_move`,
+  `_palette_selected`, the `can_focus` click path, auto-sizing and `plain()` escaping
+  are shared untouched. An `@token` ending at the cursor (`(?<!\S)@`, so an @ inside a
+  word — an email — never triggers; typing only, no cursor-move watching) switches to
+  file mode: `workspace_files` walks the cwd (pruning the junk four and the home's own
+  folder — a `pb` run from `$HOME` must not index its own state), lazily on first
+  trigger per cwd via a non-exclusive worker + `asyncio.to_thread` (the response
+  worker survives; `(indexing…)` shows meanwhile), and the trigger's cwd comparison
+  IS the `/cd`/switch invalidation — `write`/`edit` calls additionally null the index.
+  The replaced span covers `@` plus the token's full extent (a cursor parked mid-token
+  still replaces the whole thing), `TextArea.replace` + an explicit cursor land right
+  after the path, and Enter falls through to a normal send on `(no match)` — Enter
+  never blocks sending. Escape dismisses the overlay without touching the editor
+  (both modes — it used to clear the editor; a half-typed prompt is data), a second
+  Escape clears. `test_at_token_*` and `test_file_index_follows_cd_and_tool_writes` pin it.
+- **↑/↓ browse prompt history at the edge lines**: with the palette closed,
+  `history_move` owns ↑ only from the editor's first line and ↓ only from its last
+  (multiline editing keeps its keys mid-text) — prior `user` entries, newest first,
+  the unsent draft stashed on the way up and restored verbatim at the bottom; the
+  cycle wraps (↑ past the oldest → the draft), ↓ on the live draft is a plain cursor
+  move, and a sent or Escape-cleared editor starts the browse over. Editing a recalled
+  prompt then walking on discards the edit (bash, not zsh per-position drafts).
+  `test_prompt_history_*` pins the loop, the gates, and the reset.
 - **`/cd` moves the work and the record**: `os.chdir` + `Session.move` relocate the file
   into the new cwd's session folder, a record-only `cd` entry notes it, and everything that
   reads `Path.cwd()` at use time (tool paths, `AGENTS.md`, new sessions) simply follows.

@@ -229,7 +229,8 @@ class StatusBar(Horizontal):
 
 class PromptInput(TextArea):
     """Pi-style editor: Enter sends, Shift+Enter inserts a newline. Up/Down/Tab
-    belong to the command palette while it's open, to the editor otherwise."""
+    belong to the command palette while it's open; with it closed, ↑/↓ at the
+    first/last line browse prompt history; every other key is the editor's."""
 
     BINDINGS = [
         Binding("enter", "submit", "Send", priority=True, show=False),
@@ -252,11 +253,11 @@ class PromptInput(TextArea):
         self.insert("\n")
 
     def action_palette_up(self) -> None:
-        if not self.app.palette_move(-1):
+        if not self.app.palette_move(-1) and not self.app.history_move(-1):
             self.action_cursor_up()
 
     def action_palette_down(self) -> None:
-        if not self.app.palette_move(1):
+        if not self.app.palette_move(1) and not self.app.history_move(1):
             self.action_cursor_down()
 
     def action_palette_tab(self) -> None:

@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -82,6 +83,26 @@ COMMANDS = {  # name -> help
 
 _ARG_COMMANDS = frozenset({"/cd", "/name"})  # picking inserts "<cmd> " so the user types the arg
 
+_AT = re.compile(r"(?<!\S)@([\w./-]*)$")  # an @token ending at the cursor (whitespace before the @)
+_TAIL = re.compile(r"[\w./-]*")  # a token's continuation past the cursor
+FILE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__"})
+FILE_ROW_CAP = 100  # a palette is visual — nobody browses thousands of rows
+
+
+def workspace_files(
+    cwd: Path, cap: int = 5000, skip: frozenset[str] = FILE_SKIP_DIRS
+) -> list[str]:
+    """The @ palette's index: workspace-relative paths, forward slashes,
+    junk folders pruned. shortcut: cap — huge trees truncate, not enumerate."""
+    paths: list[str] = []
+    for root, dirs, files in os.walk(cwd):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for name in files:
+            paths.append((Path(root) / name).relative_to(cwd).as_posix())
+            if len(paths) >= cap:
+                return sorted(paths)
+    return sorted(paths)
+
 COMPACT_PROMPT = (
     "You are compacting a coding agent session. Summarize the conversation "
     "into a state-of-the-work brief the same agent continues from in a fresh "
@@ -126,7 +147,14 @@ class PebbleApp(App[None]):
         self._compact_toasted = False  # the amber-gauge suggestion fires once per session
         self._worker = None
         self._stop: threading.Event | None = None
-        self._palette_names: list[str] = []  # the palette's real commands, by row
+        self._palette_names: list[str] = []  # the palette's rows: commands, or file paths
+        self._palette_mode = "command"  # what the open palette lists: "command" | "file"
+        self._palette_span: tuple[int, int, int] | None = None  # the @token: (row, start, end)
+        self._file_index: list[str] | None = None  # the @ palette's paths, walked lazily per cwd
+        self._file_cwd: Path | None = None  # the cwd the index was walked from
+        self._file_indexing = False  # one walk at a time
+        self._hist_index: int | None = None  # prompt history: None = the live draft
+        self._hist_draft = ""  # the unsent draft, stashed while browsing
 
     # -- layout ----------------------------------------------------------
 
@@ -294,6 +322,8 @@ class PebbleApp(App[None]):
     def _hide_palette(self) -> None:
         self.query_one("#palette", OptionList).display = False
         self._palette_names = []
+        self._palette_mode = "command"
+        self._palette_span = None
 
     def _palette_selected(self) -> str | None:
         """The currently highlighted palette command, or None when closed/unmatched."""
@@ -333,6 +363,9 @@ class PebbleApp(App[None]):
         raw = editor.text
         text = raw.strip()
         selected = self._palette_selected()
+        if self._palette_mode == "file" and selected is not None:
+            self._complete_file(selected)  # Enter completes the @token, never sends
+            return
         if (
             selected is not None
             and raw.startswith("/")
@@ -347,6 +380,7 @@ class PebbleApp(App[None]):
         self._hide_palette()
         editor.load_text("")
         editor.focus()
+        self._hist_index = None  # a sent prompt starts history over from the newest
         if not text:
             return
         if text.startswith("/"):
@@ -369,8 +403,17 @@ class PebbleApp(App[None]):
         self.refresh_palette(event.text_area.text)
 
     def refresh_palette(self, text: str) -> None:
-        """Show the command palette while the editor holds a bare '/command'."""
+        """The palette overlay: an '@token' ending at the cursor lists
+        workspace files, a bare '/command' lists commands — anything else
+        hides it."""
         palette = self.query_one("#palette", OptionList)
+        editor = self.query_one("#prompt", PromptInput)
+        row, col = editor.cursor_location
+        line = editor.get_line(row).plain
+        token = _AT.search(line[:col])
+        if token is not None:
+            self._file_palette(row, token.start(), col, token.group(1), line)
+            return
         if text.startswith("/") and " " not in text and "\n" not in text:
             needle = text.lower()
             self._palette_names = [
@@ -389,6 +432,100 @@ class PebbleApp(App[None]):
             palette.display = True
         else:
             self._hide_palette()
+
+    def _file_palette(
+        self, row: int, start: int, col: int, needle: str, line: str
+    ) -> None:
+        """Open the palette over an @token: workspace files filtered by the
+        needle (case-insensitive substring). The span covers @ plus the
+        token's full extent, so a cursor parked mid-token still replaces the
+        whole thing."""
+        self._palette_mode = "file"
+        self._palette_span = (row, start, col + len(_TAIL.match(line[col:]).group(0)))
+        if self._file_index is None or self._file_cwd != Path.cwd():
+            # the cwd comparison IS the /cd and session-switch invalidation
+            if not self._file_indexing:
+                self._file_indexing = True
+                self.run_worker(self._index_files())
+            self._palette_names = []
+            options: list[str | Option] = [Option("[dim](indexing…)[/]", disabled=True)]
+        else:
+            low = needle.lower()
+            names = [p for p in self._file_index if low in p.lower()][:FILE_ROW_CAP]
+            self._palette_names = names
+            options = (
+                [self._file_row(p) for p in names]
+                if names
+                else [Option("[dim](no match)[/]", disabled=True)]
+            )
+        palette = self.query_one("#palette", OptionList)
+        palette.clear_options().add_options(options)
+        palette.highlighted = 0 if self._palette_names else None
+        palette.display = True
+
+    async def _index_files(self) -> None:
+        """Worker: walk the workspace once, off the loop thread — the palette
+        re-renders with real rows when the index lands."""
+        cwd = Path.cwd()
+        try:
+            # the home is not the workspace — its folder never lists (a pb run
+            # from $HOME with the default ~/.pebble would index its own state)
+            skip = FILE_SKIP_DIRS | {self.user_dir.name}
+            self._file_index = await asyncio.to_thread(workspace_files, cwd, 5000, skip)
+            self._file_cwd = cwd
+            self.refresh_palette(self.query_one("#prompt", PromptInput).text)
+        except OSError:  # an unreadable tree lists nothing
+            self._file_index = []
+        finally:
+            self._file_indexing = False
+
+    def _file_row(self, path: str) -> str:
+        """One @ row: dim directory, bold file — both through plain(), the
+        markup rule holds for paths too."""
+        head, _, name = path.rpartition("/")
+        return f"[dim]{plain(head + '/') if head else ''}[/][b]{plain(name)}[/]"
+
+    def _complete_file(self, path: str) -> None:
+        """Replace the @token in place with the picked path, the cursor right
+        after it — typing continues seamlessly."""
+        editor = self.query_one("#prompt", PromptInput)
+        span = self._palette_span
+        self._hide_palette()  # synchronous: guards a rapid double-pick
+        if span is None:
+            return
+        row, start, end = span
+        editor.replace(path, (row, start), (row, end))  # fires Changed → the palette stays hidden
+        editor.cursor_location = (row, start + len(path))
+
+    def history_move(self, delta: int) -> bool:
+        """↑/↓ with the palette closed: recall prior prompts shell-style —
+        ↑ from the first line walks back, ↓ from the last walks forward,
+        past the end restores the stashed draft verbatim. False = the key
+        stays the editor's (a mid-multiline cursor, no history, or ↓ on
+        the live draft). shortcut: editing a recalled prompt then walking
+        on discards the edit — bash behavior, not zsh per-position drafts."""
+        editor = self.query_one("#prompt", PromptInput)
+        row = editor.cursor_location[0]
+        last = len(editor.text.split("\n")) - 1
+        if (delta < 0 and row != 0) or (delta > 0 and row != last):
+            return False
+        prompts = [e["content"] for e in self.session.entries if e["type"] == "user"]
+        if not prompts:
+            return False
+        if self._hist_index is None:
+            if delta > 0:
+                return False  # ↓ on the live draft: a plain cursor move
+            self._hist_draft = editor.text  # the unsent draft, restored at the bottom
+            self._hist_index = len(prompts) - 1
+        else:
+            self._hist_index += delta
+            if not 0 <= self._hist_index < len(prompts):
+                self._hist_index = None  # past the end: the draft comes back
+        text = self._hist_draft if self._hist_index is None else prompts[self._hist_index]
+        editor.load_text(text)  # fires Changed → the palette recomputes around it
+        lines = text.split("\n")
+        editor.cursor_location = (len(lines) - 1, len(lines[-1]))
+        return True
 
     def on_resize(self) -> None:
         palettes = self.query("#palette")
@@ -410,13 +547,18 @@ class PebbleApp(App[None]):
         return True
 
     def palette_complete(self) -> None:
-        """TAB: complete the editor with the highlighted command and move the
-        cursor to its end so arguments append instead of prepending. load_text
-        fires Changed, so the palette re-renders around the exact match."""
+        """TAB: file mode replaces the @token in place with the highlighted
+        path; command mode completes the editor with the highlighted command
+        and moves the cursor to its end so arguments append instead of
+        prepending. Both fire Changed, so the palette re-renders around the
+        result."""
         cmd = self._palette_selected()
         if cmd is None:
             return
-        self._set_prompt(cmd)
+        if self._palette_mode == "file":
+            self._complete_file(cmd)
+        else:
+            self._set_prompt(cmd)
 
     async def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
@@ -424,6 +566,9 @@ class PebbleApp(App[None]):
         if event.option_list.id != "palette":
             return
         if event.option_index >= len(self._palette_names):
+            return
+        if self._palette_mode == "file":
+            self._complete_file(self._palette_names[event.option_index])
             return
         await self._activate_palette_command(
             self._palette_names[event.option_index], from_exact=False
@@ -806,6 +951,8 @@ class PebbleApp(App[None]):
                     )
                     started = time.perf_counter()
                     output, diff = await asyncio.to_thread(self._run_tool, call)
+                    if call["name"] in ("write", "edit"):
+                        self._file_index = None  # the @ palette re-walks on the next trigger
                     elapsed = time.perf_counter() - started
                     # secs rides the record so a resumed card shows the real duration
                     self.session.append("tool_result", callId=call["id"],
@@ -1034,8 +1181,13 @@ class PebbleApp(App[None]):
             worker.cancel()
             await self.say(Static("[i]⏹ stopped[/]", classes="aborted"))
         else:
-            # nothing to stop: clear the editor / close the palette
-            self.query_one("#prompt", PromptInput).load_text("")
+            if self.query_one("#palette", OptionList).display:
+                self._hide_palette()  # dismiss the overlay, the draft survives
+                return
+            # nothing to stop, no palette: clear the editor
+            editor = self.query_one("#prompt", PromptInput)
+            editor.load_text("")
+            self._hist_index = None  # a cleared editor starts history over
 
 
 def main() -> None:
