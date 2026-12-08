@@ -1528,6 +1528,65 @@ async def test_compact_summarizes_and_continues(tmp_path, monkeypatch):
         assert [m["content"] for m in follow[2:]] == ["second", "reply 2", "third"]
 
 
+async def test_compact_card_renders_brief_in_full_transcript(tmp_path, monkeypatch):
+    # regression: CompactionCard subclassed Vertical (height: 1fr), which collapsed
+    # to 1 row once prior turns filled #transcript, hiding the Markdown brief
+    brief = "# Brief\n\n" + "\n".join(f"- Item {i}" for i in range(10))
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", brief),
+                ("usage", {"prompt_tokens": 7_721, "completion_tokens": 688}),
+            ]
+        ),
+    )
+    user_dir = tmp_path / "user"
+    app = _connected_app(user_dir)
+    async with app.run_test(size=(100, 30)) as pilot:
+        for i in range(8):
+            reply = f"Turn {i}\n\n" + "\n".join(f"line {j}" for j in range(4))
+            app.session.append("user", content=f"prompt {i}")
+            app.session.append("assistant", content=reply)
+            await app.say(UserMessage(f"prompt {i}"))
+            await app.say(Markdown(reply))
+        await pilot.pause()
+
+        transcript = app.query_one("#transcript")
+        assert transcript.virtual_size.height > transcript.region.height  # already overflowing
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        card = app.query_one(CompactionCard)
+        assert card._body.size.height > 1
+        assert card.size.height == card._head.size.height + card._body.size.height
+        assert card._body.region.height == card._body.size.height
+        assert card._body.region.y >= card._head.region.bottom
+        assert card._body.region.bottom <= card.region.bottom
+
+        # mounting more turns after /compact keeps the card unclipped too
+        for i in range(4):
+            await app.say(Markdown(f"After {i}\n\nmore lines\nmore lines"))
+        await pilot.pause()
+        assert card.size.height == card._head.size.height + card._body.size.height
+
+    # replay on restart into an overflowing transcript preserves the card layout
+    resumed = _connected_app(user_dir)
+    async with resumed.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        resumed_transcript = resumed.query_one("#transcript")
+        assert resumed_transcript.virtual_size.height > resumed_transcript.region.height
+        resumed_card = resumed.query_one(CompactionCard)
+        assert resumed_card._body.size.height > 1
+        assert resumed_card.size.height == (
+            resumed_card._head.size.height + resumed_card._body.size.height
+        )
+
+
 async def test_compact_marathon_keeps_the_final_reply(tmp_path, monkeypatch):
     # one prompt, then a tool marathon: the boundary falls back to the last
     # assistant entry — the summarize request carries the whole loop, the

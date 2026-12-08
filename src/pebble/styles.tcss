@@ -85,8 +85,12 @@ Markdown {
 
 /* /compact's card: the harness header dims above a normal-looking reply —
    the body is a Markdown child, so the global Markdown margin rule would
-   push it off its header; the card's own margin separates the block. */
+   push it off its header; the card's own margin separates the block.
+   height: auto keeps the card sized to header + brief inside a full
+   #transcript (Vertical's default height: 1fr collapsed to 1 row and
+   clipped the Markdown body). */
 .compaction {
+    height: auto;
     margin: 1 0;
 }
 .compaction .compact-head {
