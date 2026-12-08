@@ -1646,6 +1646,49 @@ async def test_compact_aborts_without_touching_the_session(tmp_path, monkeypatch
         assert app.query_one("#working", WorkingLine).display is False
 
 
+async def test_compact_error_and_empty_summary_leave_session_untouched(tmp_path, monkeypatch):
+    responses = iter(
+        [
+            [("content", "   \n"), ("usage", {"prompt_tokens": 100, "completion_tokens": 1})],
+            OSError("connection refused"),
+        ]
+    )
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        outcome = next(responses)
+        if isinstance(outcome, Exception):
+            raise outcome
+        yield from outcome
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        s = app.session
+        s.append("user", content="first")
+        s.append("assistant", content="reply")
+        editor = app.query_one("#prompt", TextArea)
+
+        # whitespace-only summary: visible error row, session untouched
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        errors = list(app.query(".error"))
+        assert len(errors) == 1
+        assert "empty summary" in str(errors[0].content)
+        assert app.query_one("#working", WorkingLine).display is False
+        assert not [e for e in s.entries if e["type"] in ("compaction", "usage")]
+
+        # transport error mid-compact: visible error row, session still untouched
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        errors = list(app.query(".error"))
+        assert len(errors) == 2
+        assert "connection refused" in str(errors[1].content)
+        assert app.query_one("#working", WorkingLine).display is False
+        assert not [e for e in s.entries if e["type"] in ("compaction", "usage")]
+
+
 async def test_amber_gauge_suggests_compact_once(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "pebble.app.stream_chat",
@@ -2292,6 +2335,36 @@ async def test_escape_dismisses_the_palette_and_keeps_the_draft(tmp_path, monkey
         await pilot.press("escape")
         await pilot.pause()
         assert editor.text == ""
+
+
+async def test_palette_file_to_command_mode_resets_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        editor.load_text("check @app")
+        editor.cursor_location = (0, len("check @app"))
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert palette.display and app._palette_mode == "file"
+
+        # jumping directly from @file mode to /command mode resets mode/span
+        editor.load_text("/help")
+        await pilot.pause()
+        assert palette.display
+        assert app._palette_mode == "command"
+        assert app._palette_span is None
+        assert app._palette_names == ["/help"]
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == ""
+        assert any("enter send" in n.message for n in app._notifications)
 
 
 async def test_file_index_follows_cd_and_tool_writes(tmp_path, monkeypatch):
