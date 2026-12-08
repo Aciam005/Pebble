@@ -2312,17 +2312,54 @@ async def test_file_index_follows_cd_and_tool_writes(tmp_path, monkeypatch):
         await pilot.pause()
         assert app._palette_names == ["web.js"]
 
-        # a write tool call invalidates the index — the next @ re-walks and sees it
+        # a write tool call creates a file — the next @ activation re-walks
+        # and it appears (every fresh open re-walks, whatever made the file)
         editor.load_text("make it")
         await pilot.press("enter")
         await app.workers.wait_for_complete()
-        assert app._file_index is None
+        editor.load_text("@")
+        editor.cursor_location = (0, 1)
+        await pilot.pause()  # the activation kicks the re-walk, old rows show
+        await app.workers.wait_for_complete()  # it lands → the rows swap in
+        await pilot.pause()
+        assert app._palette_names == ["made.py", "web.js"]
+
+
+async def test_at_rewalks_on_each_open_so_new_files_appear(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "old.py").write_text("x")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
         editor.load_text("@")
         editor.cursor_location = (0, 1)
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert app._palette_names == ["made.py", "web.js"]
+        assert app._palette_names == ["src/old.py"]
+
+        # a file lands on disk after launch — another editor, a build, anything
+        (tmp_path / "src" / "new.py").write_text("x")
+
+        # still within the first activation: its rows are the snapshot —
+        # no re-walk per keystroke
+        editor.load_text("@new")
+        editor.cursor_location = (0, 4)
+        await pilot.pause()
+        assert app._palette_names == []  # new.py is not in the open snapshot
+        assert app._file_indexing is False
+
+        # reopening (Escape, then @) is a fresh activation: the re-walk runs
+        # and the new file appears
+        await pilot.press("escape")
+        editor.load_text("@new")
+        editor.cursor_location = (0, 4)
+        await pilot.pause()  # fresh activation → the re-walk starts
+        await app.workers.wait_for_complete()  # lands → the rows swap in
+        await pilot.pause()
+        assert app._palette_names == ["src/new.py"]
+        assert editor.text == "@new"  # Escape kept the draft all along
 
 
 async def test_prompt_history_up_down_and_draft_restore(tmp_path, monkeypatch):

@@ -439,14 +439,16 @@ class PebbleApp(App[None]):
         """Open the palette over an @token: workspace files filtered by the
         needle (case-insensitive substring). The span covers @ plus the
         token's full extent, so a cursor parked mid-token still replaces the
-        whole thing."""
+        whole thing. A fresh activation (the palette entering file mode)
+        re-walks the workspace — files created after launch land when the
+        walk does, the old rows showing meanwhile. shortcut: while one
+        activation stays open its rows are that snapshot — a file created
+        mid-typing needs one reopen (Escape, then @) to show."""
+        fresh = self._palette_mode != "file"
         self._palette_mode = "file"
         self._palette_span = (row, start, col + len(_TAIL.match(line[col:]).group(0)))
         if self._file_index is None or self._file_cwd != Path.cwd():
-            # the cwd comparison IS the /cd and session-switch invalidation
-            if not self._file_indexing:
-                self._file_indexing = True
-                self.run_worker(self._index_files())
+            # no index yet, or it belongs to another folder (a /cd, a switch)
             self._palette_names = []
             options: list[str | Option] = [Option("[dim](indexing…)[/]", disabled=True)]
         else:
@@ -458,14 +460,19 @@ class PebbleApp(App[None]):
                 if names
                 else [Option("[dim](no match)[/]", disabled=True)]
             )
+        if fresh and not self._file_indexing:
+            self._file_indexing = True
+            self.run_worker(self._index_files())
         palette = self.query_one("#palette", OptionList)
         palette.clear_options().add_options(options)
         palette.highlighted = 0 if self._palette_names else None
         palette.display = True
 
     async def _index_files(self) -> None:
-        """Worker: walk the workspace once, off the loop thread — the palette
-        re-renders with real rows when the index lands."""
+        """Worker: walk the workspace, off the loop thread — a fresh @
+        activation re-walks; the palette swaps in the rows when the walk
+        lands, and only while it is still open: a dismissed palette never
+        resurrects on a background refresh."""
         cwd = Path.cwd()
         try:
             # the home is not the workspace — its folder never lists (a pb run
@@ -473,7 +480,8 @@ class PebbleApp(App[None]):
             skip = FILE_SKIP_DIRS | {self.user_dir.name}
             self._file_index = await asyncio.to_thread(workspace_files, cwd, 5000, skip)
             self._file_cwd = cwd
-            self.refresh_palette(self.query_one("#prompt", PromptInput).text)
+            if self.query_one("#palette", OptionList).display:
+                self.refresh_palette(self.query_one("#prompt", PromptInput).text)
         except OSError:  # an unreadable tree lists nothing
             self._file_index = []
         finally:
@@ -951,8 +959,6 @@ class PebbleApp(App[None]):
                     )
                     started = time.perf_counter()
                     output, diff = await asyncio.to_thread(self._run_tool, call)
-                    if call["name"] in ("write", "edit"):
-                        self._file_index = None  # the @ palette re-walks on the next trigger
                     elapsed = time.perf_counter() - started
                     # secs rides the record so a resumed card shows the real duration
                     self.session.append("tool_result", callId=call["id"],
