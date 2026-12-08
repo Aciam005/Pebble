@@ -215,7 +215,9 @@ class StatusBar(Horizontal):
         speed = "—" if tok_s is None else f"{tok_s:.1f}"
         cost = "—" if cost_usd is None else f"${cost_usd:,.2f}"
         self.last_stats = (
-            f"[b]{session}[/]  [dim]•[/]  "
+            # the session cell carries arbitrary text (a /name label, a first
+            # prompt) — plain() keeps its brackets from eating the markup
+            f"[b]{plain(session)}[/]  [dim]•[/]  "
             f"{plain(model)}  [dim]•[/]  ↑[b]{tokens_in:,}[/] ↓[b]{tokens_out:,}[/] tok"
             f"  [dim]•[/]  [b]{speed}[/] tok/s  [dim]•[/]  {cost}  [dim]•[/]  "
             f"thinking: [b]{thinking}[/]"

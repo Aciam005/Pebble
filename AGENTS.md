@@ -64,6 +64,11 @@ continues the same session on top of it — one `compaction` entry becomes the c
 root (the current exchange stays verbatim), the transcript gains a `⧗ compacted N turns —
 X tok in → Y tok out` header over the brief rendered like any normal reply, the footer gauge
 drops to the brief's size, and the amber gauge suggests the command once per session.
+Label pass: `/name <text>` appends a record-only `label` entry and the session's
+title becomes the newest label (else the first prompt as before) — the `/sessions`
+rows and its search (the title is the search field) plus the footer's session cell
+(which showed the s-tag until now) read one human name, bare `/name` prints the
+current one, and the entry never reaches the context.
 
 
 ## Commands
@@ -79,14 +84,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), the `/name` command (a record-only label append; the footer cell reads the title), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search and a gather that runs every connection in parallel (rows land per completion, caps collected per model), arrows that wrap the list ends with the window following (`_move_highlight`, shared with `/sessions`), per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json` — thinking picks and discovered caps share one dict entry per connection+model, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` (raw `data[]` entries) + `model_caps` (context/pricing extraction) + Ollama `POST {origin}/api/show` (thinking levels + `_show_context_length`: `num_ctx`, else the trained max) |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages — the nearest `compaction` entry is the walk's new root (its summary → one user message, entries above its `keptFrom` boundary stay in the file); `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar (a compaction's `tok` is the gauge until the next request); `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages — the nearest `compaction` entry is the walk's new root (its summary → one user message, entries above its `keptFrom` boundary stay in the file); `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar (a compaction's `tok` is the gauge until the next request); `cwd`/`title` read the record for the sessions menu (`title`: the newest `/name` label, else the first prompt), which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced; the session cell shows the session's title — a `/name` label or first prompt, arbitrary text, so `plain()` wraps it) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
@@ -143,7 +148,11 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   drop, the next
   request leading with the brief — the marathon fallback, the mid-stream refusal, the
   all-or-nothing abort, the once-per-session amber suggestion, and the card + gauge +
-  brief restoring across a restart), `load_skills`' frontmatter
+  brief restoring across a restart), the `/name` pass (the label winning the title,
+  newest label first, the 48-char truncation, the entry staying out of the context;
+  the flow: the palette arg pre-fill, the footer cell and its markup-safe brackets,
+  bare `/name` printing the current one, the `/sessions` row + search, the restart
+  restore), `load_skills`' frontmatter
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title, the
@@ -223,7 +232,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 - **The session file is the record, the path is the context**: entries are appended one JSON
   line at a time, never rewritten — every entry gets `id`/`parentId` at its current leaf, and
   `buildContext()` walks leaf → root into OpenAI messages (tool_call entries group into the
-  assistant message that made them; record-only types — model/thinking/usage/cd — stay in the
+  assistant message that made them; record-only types — model/thinking/usage/cd/label — stay in the
   file, not the context). Deleting a session = deleting its file. Launch resumes the newest
   file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders
   prompts, replies, and the compaction card; reasoning and tool history stay in the file.
@@ -322,7 +331,9 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   unescaped `[` as a tag start — rich's `escape()` only neutralizes complete `[tag]`
   pairs, and a `[System.Environment]` cut in half by the `ToolCall` title's 57-char
   limit once swallowed the title's `[dim]` and orphaned its `[/]` (`MarkupError` killed
-  the response worker mid-stream). `plain()` escapes every bracket;
+  the response worker mid-stream). `plain()` escapes every bracket; the footer's session
+  cell joined this rule the day it started carrying the `/name` label — the old s-tag
+  was markup-safe by accident;
   `test_plain_escapes_every_bracket_for_textual_markup` pins the round-trip and
   `test_toolcall_title_survives_a_truncated_bracket_pair` the crash itself.
 - **The palette owns ↑/↓/Tab while it is open**: they are priority bindings on

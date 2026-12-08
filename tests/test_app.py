@@ -1110,6 +1110,21 @@ def test_session_cwd_and_title_read_the_record(tmp_path):
     assert session.cwd == str(tmp_path / "gamma")  # the newest cd entry wins
 
 
+def test_label_titles_the_session(tmp_path):
+    user = tmp_path / "user"
+    session = Session.create(user, tmp_path)
+    session.append("user", content="fix the\nlogin   bug")
+    assert session.title == "fix the login bug"  # no label: the first prompt
+    session.append("label", label="auth flow")
+    assert session.title == "auth flow"  # the label wins
+    session.append("label", label="auth rework")
+    assert session.title == "auth rework"  # the newest label wins, rename = append
+    session.append("label", label="x" * 60)
+    assert len(session.title) == 49 and session.title.endswith("…")  # truncated
+    # record-only: the label never reaches the context
+    assert session.build_context() == [{"role": "user", "content": "fix the\nlogin   bug"}]
+
+
 def test_all_sessions_groups_by_record_and_orders_newest_first(tmp_path):
     user = tmp_path / "user"
     one = Session.create(user, tmp_path / "alpha")
@@ -2073,6 +2088,69 @@ async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monk
         await pilot.press("enter")
         await pilot.pause()
         assert Path.cwd() == target
+
+
+async def test_name_labels_the_session_and_the_surfaces_show_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
+    user_dir = tmp_path / "user"
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        app.session.append("user", content="hey")  # an accidental first prompt
+        # the palette pre-fills arg commands: /na picks /name with a trailing space
+        editor.load_text("/na")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == "/name "
+        editor.load_text("/name fix auth flow")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        entry = app.session.entries[-1]
+        assert entry["type"] == "label" and entry["label"] == "fix auth flow"
+        # record-only: the context never sees it
+        assert app.session.build_context() == [{"role": "user", "content": "hey"}]
+        # the footer's session cell shows the label
+        assert "fix auth flow" in app.query_one("#status", StatusBar).last_stats
+        # bare /name prints the current one
+        editor.load_text("/name")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert list(app._notifications)[-1].message == "name: fix auth flow"
+        # a bracket in a label must not eat the footer's markup (plain())
+        editor.load_text("/name fix [auth] flow")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.session.title == "fix [auth] flow"  # the newest label wins
+        assert "fix \\[auth] flow" in app.query_one("#status", StatusBar).last_stats
+
+        # /sessions rows and the search show the label
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        assert isinstance(modal, SessionsModal)
+        options = modal.query_one("#sessions", OptionList)
+        assert options.option_count == 2  # the folder heading + this session
+        assert "fix \\[auth] flow" in str(options.get_option_at_index(1).prompt)
+        for key in "auth":
+            await pilot.press(key)  # the search Input holds the focus
+        await pilot.pause()
+        assert options.option_count == 2  # the label is the search field too
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+
+    # a fresh boot: the label restores from the file
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        assert isinstance(modal, SessionsModal)
+        options = modal.query_one("#sessions", OptionList)
+        assert "fix \\[auth] flow" in str(options.get_option_at_index(1).prompt)
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
 
 
 async def test_sessions_menu_resumes_across_folders(tmp_path, monkeypatch):

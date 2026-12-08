@@ -76,10 +76,11 @@ COMMANDS = {  # name -> help
     "/sessions": "resume a past session",
     "/thinking": "pick thinking level",
     "/new": "start a fresh session",
+    "/name": "name this session",
     "/help": "show keys",
 }
 
-_ARG_COMMANDS = frozenset({"/cd"})  # picking inserts "<cmd> " so the user types the arg
+_ARG_COMMANDS = frozenset({"/cd", "/name"})  # picking inserts "<cmd> " so the user types the arg
 
 COMPACT_PROMPT = (
     "You are compacting a coding agent session. Summarize the conversation "
@@ -246,7 +247,7 @@ class PebbleApp(App[None]):
         priced = "promptPrice" in caps or "completionPrice" in caps
         self.query_one("#status", StatusBar).render_stats(
             cwd=str(Path.cwd()),
-            session=self.session.name if self.session else "—",
+            session=self.session.title if self.session else "—",
             model=self.model or "no model",
             thinking=self.thinking_display(),
             tokens_in=self.tokens_in,
@@ -480,6 +481,13 @@ class PebbleApp(App[None]):
             self.session.move(self.user_dir, path)
             self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
             self.notify(f"cwd → {plain(str(path))}")
+        elif name == "/name":
+            label = text[len("/name"):].strip()
+            if not label:
+                self.notify(f"name: {plain(self.session.title)}")
+                return
+            self.session.append("label", label=label)  # record-only: the context never sees it
+            self.notify(f"name → {plain(label)}")
         elif name.startswith("/skill:"):
             if not self._require_model():
                 return
