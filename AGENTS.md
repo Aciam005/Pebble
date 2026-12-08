@@ -292,14 +292,17 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   `keptFrom` tail rides verbatim on top; `last_prompt_tokens` walks reversed so the
   entry's `tok` is the gauge until the next request measures the truth — the summarize
   leg's own prompt tokens are the OLD context and must never pin the bar red. The card is
-  a normal message: `CompactionCard` — a harness header (`⧗ compacted N turns — X tok in →
+  a normal message: `CompactionCard` (`VerticalGroup` / `height: auto`, not `Vertical`'s
+  `height: 1fr`, which collapses to 1 row in a full `#transcript` and clips the `Markdown`
+  brief) — a harness header (`⧗ compacted N turns — X tok in →
   Y tok out`, built from the entry's `inTok`/`tok`, never the model's words) above the
   brief as a `Markdown` body, so nothing to reveal and no Ctrl+O; replay re-renders it.
   The flow rides the shared `_start_worker` scaffold (Escape aborts it like any response,
   and a mid-stream `/compact` is refused the way `/sessions` is), and the amber gauge
   (≥ 50% of the model's limit) suggests `/compact` once per session — auto-compaction
   stays off: a surprise summarize mid-task erodes trust. `test_compact_summarizes_and_continues`
-  pins the flow, `test_session_context_stops_at_the_compaction` the walk,
+  pins the flow, `test_compact_card_renders_brief_in_full_transcript` the non-clipped card
+  layout, `test_session_context_stops_at_the_compaction` the walk,
   `test_compact_marathon_keeps_the_final_reply` the fallback,
   `test_compact_aborts_without_touching_the_session` the all-or-nothing,
   `test_amber_gauge_suggests_compact_once` the suggestion, and
