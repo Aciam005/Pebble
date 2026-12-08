@@ -1,3 +1,3 @@
 """Pebble — a Pi-inspired coding agent TUI."""
 
-__version__ = "0.1.14"
+__version__ = "0.1.15"

@@ -83,8 +83,12 @@ each @ open re-walks, so files created after launch — by tools, another editor
 only while the palette is still open — a dismissed one never resurrects), the trigger's
 cwd comparison rebuilds for a new folder (a `/cd`, a session switch), rows filter as
 you type (case-insensitive substring),
-and ↑/↓ + Tab/Enter (or a click) replace the `@token` in place with the cursor right
-after it, so typing continues seamlessly; with the palette closed, ↑/↓ on the editor's
+and ↑/↓ + Tab/Enter (or a click) complete the path in place — the `@` stays, the
+whole mention tinted `bold cyan` in the editor (`PromptInput.get_line`, TextArea's
+render-only styling hook — the session records plain text), the cursor right after
+it so typing continues seamlessly (the completion's own `Changed` is swallowed, else
+the inserted `@path` would read as a fresh token and re-open the palette, and the
+next Enter would complete instead of send); with the palette closed, ↑/↓ on the editor's
 first/last line browse prior prompts from the session (the unsent draft stashed,
 restored verbatim at the bottom, `history_move`), and Escape dismisses the palette
 without clearing the editor — the draft survives, a second Escape clears it.
@@ -110,7 +114,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
 | `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages — the nearest `compaction` entry is the walk's new root (its summary → one user message, entries above its `keptFrom` boundary stay in the file); `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar (a compaction's `tok` is the gauge until the next request); `cwd`/`title` read the record for the sessions menu (`title`: the newest `/name` label, else the first prompt), which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput` (↑/↓ hand off palette → history → cursor), `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced; the session cell shows the session's title — a `/name` label or first prompt, arbitrary text, so `plain()` wraps it) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput` (↑/↓ hand off palette → history → cursor; `get_line` tints `@` mentions `bold cyan` — `MENTION`, render-only, the text stays plain), `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced; the session cell shows the session's title — a `/name` label or first prompt, arbitrary text, so `plain()` wraps it) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
@@ -157,8 +161,10 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   absent from the replay, and the palette
   listing + completing `/skill:` commands), and on the files pass (the @ overlay listing
   workspace files with junk and the home pruned, an @ inside a word never triggering,
-  the filter narrowing as you type, Tab/Enter/click replacing the @token in place with
-  the cursor after the path and Enter-on-no-match sending the prompt verbatim, Escape
+  the filter narrowing as you type, Tab/Enter/click completing `@path` in place (the
+  @ kept, the mention tinted — span pinned on `get_line`, the cursor after it,
+  Enter-right-after-a-completion sending, and Enter-on-no-match sending the prompt
+  verbatim), Escape
   dismissing without losing the draft, the index following `/cd`, every fresh @
   activation re-walking so post-launch files appear on the next open (a
   mid-activation keystroke staying on the snapshot), `workspace_files`' unit pass —
@@ -400,10 +406,16 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   activation the rows are its snapshot — shortcut: a file created mid-typing needs one
   reopen (Escape, @). The trigger's cwd comparison IS the `/cd`/switch rebuild — a
   wrong-folder index never shows (`(indexing…)` instead).
-  The replaced span covers `@` plus the token's full extent (a cursor parked mid-token
-  still replaces the whole thing), `TextArea.replace` + an explicit cursor land right
-  after the path, and Enter falls through to a normal send on `(no match)` — Enter
-  never blocks sending. Escape dismisses the overlay without touching the editor
+  The replaced span covers the token's text only — the `@` stays, so the completed
+  mention is `@path` (a cursor parked mid-token still replaces the whole thing),
+  `TextArea.replace` + an explicit cursor land right after the path, and the
+  completion's own `Changed` is swallowed (`_palette_skip`): the inserted `@path`
+  matches the trigger pattern, so unswallowed it would re-open the palette and the
+  next Enter would complete instead of send — any real keystroke (editing the
+  mention re-filters, a space ends the token) refreshes normally. The mention is
+  tinted by `PromptInput.get_line` (`MENTION`, `bold cyan`) — render-only styling,
+  the session and the context record the plain text. Enter falls through to a
+  normal send on `(no match)` — Enter never blocks sending. Escape dismisses the overlay without touching the editor
   (both modes — it used to clear the editor; a half-typed prompt is data), a second
   Escape clears. `test_at_token_*`, `test_at_rewalks_on_each_open_so_new_files_appear`,
   and `test_file_index_follows_cd_and_tool_writes` pin it.

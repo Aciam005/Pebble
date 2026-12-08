@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -10,6 +13,9 @@ from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 from . import __version__
 
 THINKING_LEVELS = ("none", "medium", "high")  # generic fallback when a model's levels are unknown
+
+MENTION = re.compile(r"(?<!\S)@[\w./-]+")  # an @mention run — tinted in the editor
+MENTION_STYLE = "bold cyan"
 
 
 def plain(text: str) -> str:
@@ -230,7 +236,9 @@ class StatusBar(Horizontal):
 class PromptInput(TextArea):
     """Pi-style editor: Enter sends, Shift+Enter inserts a newline. Up/Down/Tab
     belong to the command palette while it's open; with it closed, ↑/↓ at the
-    first/last line browse prompt history; every other key is the editor's."""
+    first/last line browse prompt history; every other key is the editor's.
+    @mentions render tinted — the @ and its path, styled by the render path
+    only (the session records the plain text)."""
 
     BINDINGS = [
         Binding("enter", "submit", "Send", priority=True, show=False),
@@ -245,6 +253,15 @@ class PromptInput(TextArea):
 
     def action_noop(self) -> None:
         pass
+
+    def get_line(self, line_index: int) -> Text:
+        """The render path's line, @mentions tinted — TextArea's documented
+        styling hook (stylize the returned Text, a fresh copy each call).
+        Styles never reach the session: only .plain is recorded."""
+        line = super().get_line(line_index)
+        for m in MENTION.finditer(line.plain):
+            line.stylize(MENTION_STYLE, m.start(), m.end())
+        return line
 
     async def action_submit(self) -> None:
         await self.app.submit_prompt()

@@ -2200,14 +2200,23 @@ async def test_at_token_filters_completes_in_place(tmp_path, monkeypatch):
         await pilot.pause()
         assert app._palette_names == ["src/screens.py"]
 
-        # Tab replaces the @token in place, cursor right after the path
+        # Tab keeps the @ and completes the path in place — a tinted mention,
+        # the cursor right after it
         await pilot.press("tab")
         await pilot.pause()
-        assert editor.text == "check src/screens.py"
-        assert editor.cursor_location == (0, len("check src/screens.py"))
+        assert editor.text == "check @src/screens.py"
+        assert editor.cursor_location == (0, len("check @src/screens.py"))
         assert palette.display is False
+        # the mention renders highlighted: the @ and the path, one span,
+        # and the recorded text stays plain
+        line = editor.get_line(0)
+        assert [(s.start, s.end) for s in line.spans] == [
+            (6, 6 + len("@src/screens.py"))
+        ]
+        assert "cyan" in str(line.spans[0].style) and "bold" in str(line.spans[0].style)
+        assert line.plain == "check @src/screens.py"
         await pilot.press("space", *"now")  # typing continues seamlessly
-        assert editor.text == "check src/screens.py now"
+        assert editor.text == "check @src/screens.py now"
 
         # Enter in file mode completes the token — it never sends
         editor.load_text("fix @map")
@@ -2215,7 +2224,7 @@ async def test_at_token_filters_completes_in_place(tmp_path, monkeypatch):
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert editor.text == "fix src/map.py"
+        assert editor.text == "fix @src/map.py"
         assert len(app.query(UserMessage)) == 0
 
         # a click on a row completes the same way
@@ -2224,9 +2233,21 @@ async def test_at_token_filters_completes_in_place(tmp_path, monkeypatch):
         await pilot.pause()
         await pilot.click("#palette", offset=(2, 1))  # row 0, inside the border
         await pilot.pause()
-        assert editor.text == "see src/app.py"
+        assert editor.text == "see @src/app.py"
         assert palette.display is False
         assert app.focused is editor
+
+        # Enter right after a completion sends — the inserted @path must not
+        # read as a fresh token and re-open the palette
+        editor.load_text("edit @screens")
+        editor.cursor_location = (0, len("edit @screens"))
+        await pilot.pause()
+        await pilot.press("tab")  # completes to @src/screens.py
+        await pilot.pause()
+        assert editor.text == "edit @src/screens.py"
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert "edit @src/screens.py" in str(app.query_one(UserMessage).content)
 
         # no match: Enter falls through and sends the prompt as typed
         editor.load_text("see @zzz")
@@ -2234,7 +2255,8 @@ async def test_at_token_filters_completes_in_place(tmp_path, monkeypatch):
         await pilot.pause()
         await pilot.press("enter")
         await app.workers.wait_for_complete()
-        assert "see @zzz" in str(app.query_one(UserMessage).content)  # sent verbatim
+        sent = list(app.query(UserMessage))[-1]
+        assert "see @zzz" in str(sent.content)  # sent verbatim
 
 
 async def test_escape_dismisses_the_palette_and_keeps_the_draft(tmp_path, monkeypatch):

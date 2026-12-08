@@ -150,6 +150,7 @@ class PebbleApp(App[None]):
         self._palette_names: list[str] = []  # the palette's rows: commands, or file paths
         self._palette_mode = "command"  # what the open palette lists: "command" | "file"
         self._palette_span: tuple[int, int, int] | None = None  # the @token: (row, start, end)
+        self._palette_skip = False  # swallow the completion's own Changed — the inserted @path is not a fresh token
         self._file_index: list[str] | None = None  # the @ palette's paths, walked lazily per cwd
         self._file_cwd: Path | None = None  # the cwd the index was walked from
         self._file_indexing = False  # one walk at a time
@@ -400,6 +401,9 @@ class PebbleApp(App[None]):
         self.start_response(None)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if self._palette_skip:  # the completion's own edit — not a user keystroke
+            self._palette_skip = False
+            return
         self.refresh_palette(event.text_area.text)
 
     def refresh_palette(self, text: str) -> None:
@@ -494,16 +498,20 @@ class PebbleApp(App[None]):
         return f"[dim]{plain(head + '/') if head else ''}[/][b]{plain(name)}[/]"
 
     def _complete_file(self, path: str) -> None:
-        """Replace the @token in place with the picked path, the cursor right
-        after it — typing continues seamlessly."""
+        """Replace the @token's text — the @ stays — with the picked path, a
+        tinted mention, the cursor right after it. The completion's own
+        Changed is swallowed: the inserted @path would read as a fresh token
+        and re-open the palette (making the next Enter complete instead of
+        send)."""
         editor = self.query_one("#prompt", PromptInput)
         span = self._palette_span
         self._hide_palette()  # synchronous: guards a rapid double-pick
         if span is None:
             return
         row, start, end = span
-        editor.replace(path, (row, start), (row, end))  # fires Changed → the palette stays hidden
-        editor.cursor_location = (row, start + len(path))
+        self._palette_skip = True
+        editor.replace(path, (row, start + 1), (row, end))  # fires one Changed
+        editor.cursor_location = (row, start + 1 + len(path))
 
     def history_move(self, delta: int) -> bool:
         """↑/↓ with the palette closed: recall prior prompts shell-style —
