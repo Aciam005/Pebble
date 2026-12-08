@@ -1064,7 +1064,7 @@ def test_tool_entries_group_into_openai_messages():
         {"type": "tool_call", "id": "t", "parentId": "a", "callId": "call_1",
          "name": "read", "arguments": "{}"},
         {"type": "tool_result", "id": "r", "parentId": "t", "callId": "call_1",
-         "content": "out"},
+         "content": "out", "secs": 0.3},
         {"type": "assistant", "id": "f", "parentId": "r", "content": "final"},
     ]
     assert session_context(entries, "f") == [
@@ -1108,6 +1108,21 @@ def test_session_cwd_and_title_read_the_record(tmp_path):
     assert session.cwd == str(tmp_path / "alpha")  # the file moved, the origin stays
     session.append("cd", cwd=str(tmp_path / "gamma"))
     assert session.cwd == str(tmp_path / "gamma")  # the newest cd entry wins
+
+
+def test_label_titles_the_session(tmp_path):
+    user = tmp_path / "user"
+    session = Session.create(user, tmp_path)
+    session.append("user", content="fix the\nlogin   bug")
+    assert session.title == "fix the login bug"  # no label: the first prompt
+    session.append("label", label="auth flow")
+    assert session.title == "auth flow"  # the label wins
+    session.append("label", label="auth rework")
+    assert session.title == "auth rework"  # the newest label wins, rename = append
+    session.append("label", label="x" * 60)
+    assert len(session.title) == 49 and session.title.endswith("…")  # truncated
+    # record-only: the label never reaches the context
+    assert session.build_context() == [{"role": "user", "content": "fix the\nlogin   bug"}]
 
 
 def test_all_sessions_groups_by_record_and_orders_newest_first(tmp_path):
@@ -1288,6 +1303,72 @@ async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
         await pilot.press("enter")
         await resumed.workers.wait_for_complete()
         assert [m["role"] for m in calls[1]] == ["system", "user", "assistant", "user"]
+
+
+async def test_resume_replays_the_tool_history(tmp_path, monkeypatch):
+    """The file is the record: a session whose work ran through tools reopens
+    with its cards, the recorded duration on each — not an amputated chat log."""
+    calls = []
+
+    def slow_run_tool(self, call):
+        time.sleep(0.12)  # a duration the 0.0s placeholder can't fake
+        return "ran", None
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        if len(calls) == 1:
+            yield ("tool_call", {"id": "call_1", "name": "bash",
+                                 "arguments": '{"command": "ls"}'})
+            yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+        else:
+            yield ("content", "done")
+            yield ("usage", {"prompt_tokens": 2, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    monkeypatch.setattr(PebbleApp, "_run_tool", slow_run_tool)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("run it")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+    resumed = _connected_app(tmp_path / "user")
+    async with resumed.run_test() as pilot:
+        lines = [json.loads(line) for line in
+                 resumed.session.path.read_text(encoding="utf-8").splitlines()]
+        secs = next(e["secs"] for e in lines if e["type"] == "tool_result")
+        assert secs >= 0.1  # the duration rode the record
+        (card,) = resumed.query(ToolCall)
+        assert card.collapsed  # exactly as it rendered live
+        title = card._title.label.plain
+        assert "bash" in title and title.endswith(f"({secs:.1f}s)")  # the file's secs
+        assert "ran" in str(card._body.content)
+        assert "[#7ee787]" not in str(card._body.content)  # diffs never replay
+        # the card rides after the reply like live, and the context is untouched
+        assert {"role": "tool", "tool_call_id": "call_1",
+                "content": "ran"} in resumed.session.build_context()
+
+
+async def test_resume_replays_old_files_and_skips_dangling_calls(tmp_path):
+    """Pre-secs files replay with the 0.0s placeholder, and an aborted call
+    (tool_call with no result) mounts no card — live it never did either."""
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test():
+        s = app.session
+        s.append("user", content="run it")
+        s.append("assistant", content="")
+        s.append("tool_call", callId="c1", name="bash", arguments='{"command": "ls"}')
+        s.append("tool_result", callId="c1", content="ok")  # old format: no secs
+        s.append("tool_call", callId="c2", name="read", arguments='{"path": "x"}')
+        s.append("assistant", content="done")
+
+    resumed = _connected_app(tmp_path / "user")
+    async with resumed.run_test() as pilot:
+        (card,) = resumed.query(ToolCall)  # the complete pair only
+        title = card._title.label.plain
+        assert "bash" in title and title.endswith("(0.0s)")  # the placeholder
+        assert "ok" in str(card._body.content)
 
 
 async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
@@ -2073,6 +2154,69 @@ async def test_cd_moves_the_session_and_the_footer_shows_the_path(tmp_path, monk
         await pilot.press("enter")
         await pilot.pause()
         assert Path.cwd() == target
+
+
+async def test_name_labels_the_session_and_the_surfaces_show_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # auto-restores the real cwd after the test
+    user_dir = tmp_path / "user"
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        app.session.append("user", content="hey")  # an accidental first prompt
+        # the palette pre-fills arg commands: /na picks /name with a trailing space
+        editor.load_text("/na")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == "/name "
+        editor.load_text("/name fix auth flow")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        entry = app.session.entries[-1]
+        assert entry["type"] == "label" and entry["label"] == "fix auth flow"
+        # record-only: the context never sees it
+        assert app.session.build_context() == [{"role": "user", "content": "hey"}]
+        # the footer's session cell shows the label
+        assert "fix auth flow" in app.query_one("#status", StatusBar).last_stats
+        # bare /name prints the current one
+        editor.load_text("/name")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert list(app._notifications)[-1].message == "name: fix auth flow"
+        # a bracket in a label must not eat the footer's markup (plain())
+        editor.load_text("/name fix [auth] flow")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.session.title == "fix [auth] flow"  # the newest label wins
+        assert "fix \\[auth] flow" in app.query_one("#status", StatusBar).last_stats
+
+        # /sessions rows and the search show the label
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        assert isinstance(modal, SessionsModal)
+        options = modal.query_one("#sessions", OptionList)
+        assert options.option_count == 2  # the folder heading + this session
+        assert "fix \\[auth] flow" in str(options.get_option_at_index(1).prompt)
+        for key in "auth":
+            await pilot.press(key)  # the search Input holds the focus
+        await pilot.pause()
+        assert options.option_count == 2  # the label is the search field too
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+
+    # a fresh boot: the label restores from the file
+    app = PebbleApp(user_dir=user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/sessions")
+        await pilot.press("enter")
+        modal = app.screen
+        assert isinstance(modal, SessionsModal)
+        options = modal.query_one("#sessions", OptionList)
+        assert "fix \\[auth] flow" in str(options.get_option_at_index(1).prompt)
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
 
 
 async def test_sessions_menu_resumes_across_folders(tmp_path, monkeypatch):

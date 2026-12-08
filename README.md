@@ -10,7 +10,8 @@ token usage and a context gauge in the footer — and tool calls (`read` / `writ
 real, their results feeding back into the stream. Sessions are append-only JSONL trees in
 `~/.pebble/sessions/`, resumed on launch; the last model pick returns on every start-up,
 `/cd` moves the working directory (the current session moves with it), and `/sessions`
-resumes any past session from a menu grouped by working folder (the current one first).
+resumes any past session from a menu grouped by working folder (the current one first)
+— its rows named by each session's `/name` label, else its first prompt.
 `/thinking` picks
 the level from a menu, `/context` shows what the model sees, and `/compact` summarizes the
 session so far into a brief the model continues from — the footer's amber gauge suggests it.
@@ -67,7 +68,8 @@ into every folder, sessions are kept per folder.
 | `/models` | gather models from every connection in parallel (a hung endpoint never delays the rest) and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
 | `/thinking` | pick the model's thinking level from the same menu the `/models` choice shows — the API's levels, or none/medium/high when unknown |
 | `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, skills, session, tools — sizes, counts, a share bar |
-| `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (a session's first prompt); picking one from another folder changes the working directory to match it |
+| `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (the session's `/name` label, else its first prompt); picking one from another folder changes the working directory to match it |
+| `/name` | label the current session — `/sessions` rows, its search, and the footer's session cell show the label; bare `/name` prints the current one |
 | `/cd` | change the working directory (relative or absolute); tools, `AGENTS.md`, and the current session follow it |
 | `/skill:<name>` | load a skill from `~/.pebble/skills/` — bare, with a prompt (`/skill:pancakes make pancakes`), or named mid-prompt (`I want /skill:pancakes make pancakes`); the skill's instructions join the conversation, then the model answers |
 
@@ -83,7 +85,8 @@ Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the tr
 while a spinning-diamond bar works above the editor — a random phrase each agent turn
 (a fresh pick whenever the model loops through tool calls), from
 `~/.pebble/spinner_texts.json` (seeded with defaults on first launch; edit the file to
-customize). The footer counts session tokens since `/new` as `↑in ↓out tok` plus the last
+customize). The footer leads with the session's name (its `/name` label, else its
+first prompt), then counts session tokens since `/new` as `↑in ↓out tok` plus the last
 reply's generation speed in tok/s — both restored on the next launch — and shows the
 session's true cost in dollars when the provider exposes per-token prices in `/models`
 (Ollama exposes none, so its cell stays `—`). Between the usage and the working directory
@@ -130,11 +133,13 @@ One append-only JSONL file per session, under `~/.pebble/sessions/--<cwd>--/`, o
 working directory. Every line is one entry (message, tool call or result, model or
 thinking-level switch, usage) linked to its parent — a tree, whose current leaf is the
 conversation. Launching Pebble resumes the newest session for the directory (the model
-pick comes back with it); `/new` starts a fresh file; `/cd` relocates the current session
+pick comes back with it) and replays the record — prompts, replies, and every tool
+call as the same collapsed card it rendered live (result text and real duration; the
+tinted diffs are UI-only and don't survive a restart); `/new` starts a fresh file; `/cd` relocates the current session
 into the new directory's folder, so it resumes there instead; deleting a session is
 deleting its file. `/sessions` lists every session in every folder, grouped by the working
 directory each file's own record names — the current folder first and marked, rows named
-by each session's first prompt, type to filter; picking a session from another folder
+by each session's `/name` label, else its first prompt, type to filter; picking a session from another folder
 changes the cwd there, and the current session is left where it belongs (a switch never
 relocates it, unlike `/cd`). shortcut: no rewind/branching UI yet — the tree format already supports it.
 

@@ -9,8 +9,9 @@ that path — not the file — is what the model sees.
 Entry types recorded now: session (metadata), user, assistant, tool_call,
 tool_result, skill (a loaded skill's instructions — they DO reach the
 context), compaction (a /compact brief — the context's new root), model /
-thinking (switches, record-only), usage, cd (a /cd relocation, record-only).
-Reserved for later phases: label, extension.
+thinking (switches, record-only), usage, cd (a /cd relocation, record-only),
+label (a /name pick — the session's title, record-only).
+Reserved for later phases: extension.
 """
 
 from __future__ import annotations
@@ -61,9 +62,18 @@ class Session:
 
     @property
     def title(self) -> str:
-        """A human name for the sessions menu: the first prompt on one
-        line, else the s-tag."""
-        first = next((e["content"] for e in self.entries if e["type"] == "user"), None)
+        """A human name for the sessions menu: the newest /name label, else
+        the first prompt on one line, else the s-tag. shortcut: scans the
+        whole file, not the leaf path (like cwd/last_model) — revisit when a
+        branching UI lands."""
+        label = next(
+            (
+                e["label"] for e in reversed(self.entries)
+                if e["type"] == "label" and e.get("label")
+            ),
+            None,
+        )
+        first = label or next((e["content"] for e in self.entries if e["type"] == "user"), None)
         first = " ".join((first or "").split())
         return f"{first[:48]}…" if len(first) > 48 else first or self.name
 
