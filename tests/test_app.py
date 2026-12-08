@@ -1528,6 +1528,65 @@ async def test_compact_summarizes_and_continues(tmp_path, monkeypatch):
         assert [m["content"] for m in follow[2:]] == ["second", "reply 2", "third"]
 
 
+async def test_compact_card_renders_brief_in_full_transcript(tmp_path, monkeypatch):
+    # regression: CompactionCard subclassed Vertical (height: 1fr), which collapsed
+    # to 1 row once prior turns filled #transcript, hiding the Markdown brief
+    brief = "# Brief\n\n" + "\n".join(f"- Item {i}" for i in range(10))
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", brief),
+                ("usage", {"prompt_tokens": 7_721, "completion_tokens": 688}),
+            ]
+        ),
+    )
+    user_dir = tmp_path / "user"
+    app = _connected_app(user_dir)
+    async with app.run_test(size=(100, 30)) as pilot:
+        for i in range(8):
+            reply = f"Turn {i}\n\n" + "\n".join(f"line {j}" for j in range(4))
+            app.session.append("user", content=f"prompt {i}")
+            app.session.append("assistant", content=reply)
+            await app.say(UserMessage(f"prompt {i}"))
+            await app.say(Markdown(reply))
+        await pilot.pause()
+
+        transcript = app.query_one("#transcript")
+        assert transcript.virtual_size.height > transcript.region.height  # already overflowing
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        card = app.query_one(CompactionCard)
+        assert card._body.size.height > 1
+        assert card.size.height == card._head.size.height + card._body.size.height
+        assert card._body.region.height == card._body.size.height
+        assert card._body.region.y >= card._head.region.bottom
+        assert card._body.region.bottom <= card.region.bottom
+
+        # mounting more turns after /compact keeps the card unclipped too
+        for i in range(4):
+            await app.say(Markdown(f"After {i}\n\nmore lines\nmore lines"))
+        await pilot.pause()
+        assert card.size.height == card._head.size.height + card._body.size.height
+
+    # replay on restart into an overflowing transcript preserves the card layout
+    resumed = _connected_app(user_dir)
+    async with resumed.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        resumed_transcript = resumed.query_one("#transcript")
+        assert resumed_transcript.virtual_size.height > resumed_transcript.region.height
+        resumed_card = resumed.query_one(CompactionCard)
+        assert resumed_card._body.size.height > 1
+        assert resumed_card.size.height == (
+            resumed_card._head.size.height + resumed_card._body.size.height
+        )
+
+
 async def test_compact_marathon_keeps_the_final_reply(tmp_path, monkeypatch):
     # one prompt, then a tool marathon: the boundary falls back to the last
     # assistant entry — the summarize request carries the whole loop, the
@@ -1644,6 +1703,49 @@ async def test_compact_aborts_without_touching_the_session(tmp_path, monkeypatch
         assert not [e for e in s.entries if e["type"] == "compaction"]
         assert not [e for e in s.entries if e["type"] == "usage"]
         assert app.query_one("#working", WorkingLine).display is False
+
+
+async def test_compact_error_and_empty_summary_leave_session_untouched(tmp_path, monkeypatch):
+    responses = iter(
+        [
+            [("content", "   \n"), ("usage", {"prompt_tokens": 100, "completion_tokens": 1})],
+            OSError("connection refused"),
+        ]
+    )
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        outcome = next(responses)
+        if isinstance(outcome, Exception):
+            raise outcome
+        yield from outcome
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        s = app.session
+        s.append("user", content="first")
+        s.append("assistant", content="reply")
+        editor = app.query_one("#prompt", TextArea)
+
+        # whitespace-only summary: visible error row, session untouched
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        errors = list(app.query(".error"))
+        assert len(errors) == 1
+        assert "empty summary" in str(errors[0].content)
+        assert app.query_one("#working", WorkingLine).display is False
+        assert not [e for e in s.entries if e["type"] in ("compaction", "usage")]
+
+        # transport error mid-compact: visible error row, session still untouched
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        errors = list(app.query(".error"))
+        assert len(errors) == 2
+        assert "connection refused" in str(errors[1].content)
+        assert app.query_one("#working", WorkingLine).display is False
+        assert not [e for e in s.entries if e["type"] in ("compaction", "usage")]
 
 
 async def test_amber_gauge_suggests_compact_once(tmp_path, monkeypatch):
@@ -2292,6 +2394,36 @@ async def test_escape_dismisses_the_palette_and_keeps_the_draft(tmp_path, monkey
         await pilot.press("escape")
         await pilot.pause()
         assert editor.text == ""
+
+
+async def test_palette_file_to_command_mode_resets_mode(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x")
+    app = PebbleApp(user_dir=tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        palette = app.query_one("#palette", OptionList)
+
+        editor.load_text("check @app")
+        editor.cursor_location = (0, len("check @app"))
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert palette.display and app._palette_mode == "file"
+
+        # jumping directly from @file mode to /command mode resets mode/span
+        editor.load_text("/help")
+        await pilot.pause()
+        assert palette.display
+        assert app._palette_mode == "command"
+        assert app._palette_span is None
+        assert app._palette_names == ["/help"]
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == ""
+        assert any("enter send" in n.message for n in app._notifications)
 
 
 async def test_file_index_follows_cd_and_tool_writes(tmp_path, monkeypatch):

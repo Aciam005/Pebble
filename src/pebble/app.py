@@ -18,6 +18,7 @@ import random
 import re
 import threading
 import time
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 from textual.app import App, ComposeResult
@@ -115,6 +116,28 @@ COMPACT_PROMPT = (
 _END = object()  # sentinel: stream_chat is exhausted
 
 
+def _is_command_token(text: str) -> bool:
+    """True when the whole editor text is a single bare '/command' token."""
+    return text.startswith("/") and " " not in text and "\n" not in text
+
+
+def _read_agents_md() -> str:
+    """Project instructions from the working directory, re-read each turn."""
+    agents = Path.cwd() / "AGENTS.md"
+    return agents.read_text(encoding="utf-8") if agents.exists() else ""
+
+
+async def _iter_stream(
+    stream: Iterator[tuple[str, object]],
+) -> AsyncIterator[tuple[str, object]]:
+    """Drive a blocking stream_chat generator off the event-loop thread."""
+    while True:
+        event = await asyncio.to_thread(next, stream, _END)
+        if event is _END:
+            return
+        yield event
+
+
 class PebbleApp(App[None]):
     TITLE = "Pebble"
     CSS_PATH = "styles.tcss"
@@ -139,12 +162,7 @@ class PebbleApp(App[None]):
         self.skills: list[dict] = []  # ~/.pebble/skills folders, loaded in on_mount — startup only
         self._commands = dict(COMMANDS)  # static + /skill:<name>, merged in on_mount
         self.session: Session | None = None  # created in on_mount (resume or fresh)
-        self.tokens_in = 0  # session totals since /new
-        self.tokens_out = 0
-        self.cost_usd = 0.0  # session spend since /new — priced models only
-        self.tok_s: float | None = None  # last response's generation speed
-        self.ctx_tokens: int | None = None  # last request's context size (footer bar)
-        self._compact_toasted = False  # the amber-gauge suggestion fires once per session
+        self._reset_session_stats()
         self._worker = None
         self._stop: threading.Event | None = None
         self._palette_names: list[str] = []  # the palette's rows: commands, or file paths
@@ -191,6 +209,28 @@ class PebbleApp(App[None]):
             return True
         self.notify("no model — run /models first", severity="error")
         return False
+
+    def _is_streaming(self) -> bool:
+        """True while a response or compaction worker is actively running."""
+        return self._worker is not None and not self._worker.is_finished
+
+    def _reject_if_streaming(self) -> bool:
+        """Refuse commands that would race an active response (/sessions,
+        /compact). True = already notified and the caller must bail out."""
+        if not self._is_streaming():
+            return False
+        self.notify("a response is streaming — escape to stop it first", severity="error")
+        return True
+
+    def _reset_session_stats(self) -> None:
+        """Zero per-session footer counters and once-per-session flags —
+        shared by __init__ and /new."""
+        self.tokens_in = 0  # session totals since /new
+        self.tokens_out = 0
+        self.cost_usd = 0.0  # session spend since /new — priced models only
+        self.tok_s: float | None = None  # last response's generation speed
+        self.ctx_tokens: int | None = None  # last request's context size (footer bar)
+        self._compact_toasted = False  # the amber-gauge suggestion fires once per session
 
     async def _reset_transcript(self) -> None:
         """An empty transcript: every widget out, the banner back — the shared
@@ -287,6 +327,7 @@ class PebbleApp(App[None]):
     def refresh_status(self) -> None:
         caps = self.model_caps()
         priced = "promptPrice" in caps or "completionPrice" in caps
+        ctx_limit = caps.get("contextLength") or CONTEXT_LIMIT
         self.query_one("#status", StatusBar).render_stats(
             cwd=str(Path.cwd()),
             session=self.session.title if self.session else "—",
@@ -296,11 +337,11 @@ class PebbleApp(App[None]):
             tokens_out=self.tokens_out,
             tok_s=self.tok_s,
             ctx_tokens=self.ctx_tokens,
-            ctx_limit=caps.get("contextLength") or CONTEXT_LIMIT,
+            ctx_limit=ctx_limit,
             # unknown prices show —, never a fake $0.00
             cost_usd=self.cost_usd if priced else None,
         )
-        self._suggest_compact(caps.get("contextLength") or CONTEXT_LIMIT)
+        self._suggest_compact(ctx_limit)
 
     def _suggest_compact(self, limit: int) -> None:
         """The gauge's own amber state points at /compact — once per session;
@@ -369,9 +410,7 @@ class PebbleApp(App[None]):
             return
         if (
             selected is not None
-            and raw.startswith("/")
-            and " " not in raw
-            and "\n" not in raw
+            and _is_command_token(raw)
             and selected.lower().startswith(raw.lower())
         ):
             await self._activate_palette_command(
@@ -406,36 +445,45 @@ class PebbleApp(App[None]):
             return
         self.refresh_palette(event.text_area.text)
 
+    def _show_palette(self, options: list[str | Option]) -> None:
+        """Populate and show #palette — shared tail of command and file modes."""
+        palette = self.query_one("#palette", OptionList)
+        palette.clear_options().add_options(options)
+        palette.highlighted = 0 if self._palette_names else None
+        palette.display = True
+
     def refresh_palette(self, text: str) -> None:
         """The palette overlay: an '@token' ending at the cursor lists
         workspace files, a bare '/command' lists commands — anything else
         hides it."""
-        palette = self.query_one("#palette", OptionList)
         editor = self.query_one("#prompt", PromptInput)
         row, col = editor.cursor_location
         line = editor.get_line(row).plain
         token = _AT.search(line[:col])
         if token is not None:
             self._file_palette(row, token.start(), col, token.group(1), line)
-            return
-        if text.startswith("/") and " " not in text and "\n" not in text:
-            needle = text.lower()
-            self._palette_names = [
-                c for c in self._commands if c.lower().startswith(needle)
-            ]
-            if self._palette_names:
-                max_pad = min(20, max(10, self.size.width // 3)) if self.size.width else 20
-                pad = min(max(len(n) for n in self._palette_names), max_pad)
-                options: list[str | Option] = [
-                    self._palette_row(n, pad) for n in self._palette_names
-                ]
-            else:
-                options = [Option("[dim](no match)[/]", disabled=True)]
-            palette.clear_options().add_options(options)
-            palette.highlighted = 0 if self._palette_names else None
-            palette.display = True
+        elif _is_command_token(text):
+            self._command_palette(text)
         else:
             self._hide_palette()
+
+    def _command_palette(self, text: str) -> None:
+        """Open the palette over a bare '/command' prefix."""
+        self._palette_mode = "command"
+        self._palette_span = None
+        needle = text.lower()
+        self._palette_names = [
+            c for c in self._commands if c.lower().startswith(needle)
+        ]
+        if self._palette_names:
+            max_pad = min(20, max(10, self.size.width // 3)) if self.size.width else 20
+            pad = min(max(len(n) for n in self._palette_names), max_pad)
+            options: list[str | Option] = [
+                self._palette_row(n, pad) for n in self._palette_names
+            ]
+        else:
+            options = [Option("[dim](no match)[/]", disabled=True)]
+        self._show_palette(options)
 
     def _file_palette(
         self, row: int, start: int, col: int, needle: str, line: str
@@ -467,10 +515,7 @@ class PebbleApp(App[None]):
         if fresh and not self._file_indexing:
             self._file_indexing = True
             self.run_worker(self._index_files())
-        palette = self.query_one("#palette", OptionList)
-        palette.clear_options().add_options(options)
-        palette.highlighted = 0 if self._palette_names else None
-        palette.display = True
+        self._show_palette(options)
 
     async def _index_files(self) -> None:
         """Worker: walk the workspace, off the loop thread — a fresh @
@@ -606,62 +651,21 @@ class PebbleApp(App[None]):
                 return
             self.run_worker(self._thinking_flow())
         elif name == "/sessions":
-            if self._worker is not None and not self._worker.is_finished:
-                # a mid-stream session swap would append the in-flight reply
-                # into the wrong file — Escape stops the stream first
-                self.notify("a response is streaming — escape to stop it first", severity="error")
+            if self._reject_if_streaming():
                 return
             self.run_worker(self._sessions_flow())
         elif name == "/compact":
-            if not self._require_model():
-                return
-            if self._worker is not None and not self._worker.is_finished:
-                # a mid-stream compaction would race the in-flight reply's leg
-                self.notify("a response is streaming — escape to stop it first", severity="error")
-                return
-            cut = self._compact_boundary()
-            if cut is None:
-                self.notify("nothing to compact yet", severity="error")
-                return
-            self._start_worker(self._compact_flow(cut), f"compact · {self.model}")
+            self._start_compact()
+            return
         elif name == "/new":
-            await self._reset_transcript()
-            remembered = load_last_model(self.user_dir)
-            if remembered is not None:
-                self._apply_pick(remembered)
-            self.session = Session.create(self.user_dir, Path.cwd())
-            if self.model and self.model_conn:
-                self.session.append(
-                    "model", model=self.model, connection=self.model_conn["api_url"]
-                )
-            self.tokens_in = 0
-            self.tokens_out = 0
-            self.cost_usd = 0.0
-            self.tok_s = None
-            self.ctx_tokens = None
-            self._compact_toasted = False
-            self.apply_thinking_level()
-            self.notify(f"new session {self.session.name}")
+            await self._new_session()
+            return
         elif name == "/cd":
-            arg = text[len("/cd"):].strip()
-            if not arg:
-                self.notify("usage: /cd <path>", severity="error")
-                return
-            path = Path(arg).expanduser().resolve()
-            if not path.is_dir():
-                self.notify(f"not a directory: {plain(arg)}", severity="error")
-                return
-            os.chdir(path)
-            self.session.move(self.user_dir, path)
-            self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
-            self.notify(f"cwd → {plain(str(path))}")
+            self._change_dir(text[len("/cd"):].strip())
+            return
         elif name == "/name":
-            label = text[len("/name"):].strip()
-            if not label:
-                self.notify(f"name: {plain(self.session.title)}")
-                return
-            self.session.append("label", label=label)  # record-only: the context never sees it
-            self.notify(f"name → {plain(label)}")
+            self._name_session(text[len("/name"):].strip())
+            return
         elif name.startswith("/skill:"):
             if not self._require_model():
                 return
@@ -675,12 +679,58 @@ class PebbleApp(App[None]):
             self.notify(f"unknown command: {plain(name)}", severity="error")
         self.refresh_status()
 
+    def _start_compact(self) -> None:
+        if not self._require_model() or self._reject_if_streaming():
+            return
+        cut = self._compact_boundary()
+        if cut is None:
+            self.notify("nothing to compact yet", severity="error")
+            return
+        self._start_worker(self._compact_flow(cut), f"compact · {self.model}")
+
+    async def _new_session(self) -> None:
+        await self._reset_transcript()
+        remembered = load_last_model(self.user_dir)
+        if remembered is not None:
+            self._apply_pick(remembered)
+        self.session = Session.create(self.user_dir, Path.cwd())
+        if self.model and self.model_conn:
+            self.session.append(
+                "model", model=self.model, connection=self.model_conn["api_url"]
+            )
+        self._reset_session_stats()
+        self.apply_thinking_level()  # ends in refresh_status — the footer follows
+        self.notify(f"new session {self.session.name}")
+
+    def _change_dir(self, arg: str) -> None:
+        if not arg:
+            self.notify("usage: /cd <path>", severity="error")
+            return
+        path = Path(arg).expanduser().resolve()
+        if not path.is_dir():
+            self.notify(f"not a directory: {plain(arg)}", severity="error")
+            return
+        os.chdir(path)
+        self.session.move(self.user_dir, path)
+        self.session.append("cd", cwd=str(path))  # record-only: the folder is the truth
+        self.notify(f"cwd → {plain(str(path))}")
+        self.refresh_status()
+
+    def _name_session(self, label: str) -> None:
+        if not label:
+            self.notify(f"name: {plain(self.session.title)}")
+            return
+        self.session.append("label", label=label)  # record-only: the context never sees it
+        self.notify(f"name → {plain(label)}")
+        self.refresh_status()
+
     async def _run_skill_command(self, text: str) -> None:
         """/skill:<name> [prompt]: the bare command loads the skill alone;
         with args the prompt lands first and the skill's content is
         appended after it — one response either way."""
-        name = text.split()[0][len("/skill:"):]
-        rest = text[len(text.split()[0]):].strip()
+        cmd = text.split()[0]
+        name = cmd[len("/skill:"):]
+        rest = text[len(cmd):].strip()
         if not name:
             self.notify("usage: /skill:<name> [prompt]", severity="error")
             return
@@ -833,14 +883,25 @@ class PebbleApp(App[None]):
         working.display = True
         self._worker = self.run_worker(coro, group="response", exclusive=True)
 
+    async def _say_error(self, message: str) -> None:
+        """Mount a visible error row in the transcript, markup-escaped."""
+        await self.say(Static(f"✗ {plain(message)}", classes="error"))
+
+    def _finish_worker(self, stop: threading.Event | None) -> None:
+        """Hide the working bar only when this worker still owns it, then
+        refresh the footer — shared teardown of _respond and _compact_flow."""
+        if self._stop is stop:  # a replaced response owns the bar now
+            self.query_one("#working").display = False
+        self.refresh_status()
+
     def system_message(self) -> dict:
         """The system prompt plus the project's AGENTS.md, re-read each turn —
         the model may edit it mid-session — plus the skills index: only
         title, description and path, so the model decides to load one."""
         text = SYSTEM_PROMPT
-        agents = Path.cwd() / "AGENTS.md"
-        if agents.exists():
-            text += "\n\n" + agents.read_text(encoding="utf-8")
+        agents_text = _read_agents_md()
+        if agents_text:
+            text += "\n\n" + agents_text
         section = skills_prompt(self.skills)
         if section:
             text += "\n\n" + section
@@ -849,8 +910,7 @@ class PebbleApp(App[None]):
     def _context_rows(self) -> list[str]:
         """The /context menu's rows: what the next request sends, by category —
         measured at execution time, because nothing is cached between turns."""
-        agents = Path.cwd() / "AGENTS.md"
-        agents_text = agents.read_text(encoding="utf-8") if agents.exists() else ""
+        agents_text = _read_agents_md()
         messages = self.session.build_context() if self.session else []
         roles = [m["role"] for m in messages]
         counts = [
@@ -918,14 +978,10 @@ class PebbleApp(App[None]):
             while True:
                 stream = stream_chat(
                     conn, model, [system] + self.session.build_context(),
-                    effort, self._stop, TOOLS,
+                    effort, stop, TOOLS,
                 )
                 calls: list[dict] = []
-                while True:
-                    event = await asyncio.to_thread(next, stream, _END)
-                    if event is _END:
-                        break
-                    kind, value = event
+                async for kind, value in _iter_stream(stream):
                     if kind == "reasoning":
                         if thinking is None:
                             thinking = ThinkingBlock()
@@ -981,13 +1037,11 @@ class PebbleApp(App[None]):
                 )
                 reply, reply_text = None, ""
         except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
-            await self.say(Static(f"✗ {plain(str(err))}", classes="error"))
+            await self._say_error(str(err))
         finally:
             if reply_text:  # keep the turn (partial on abort) for the next request
                 self.session.append("assistant", content=reply_text)
-            if self._stop is stop:  # a replaced response owns the bar now
-                self.query_one("#working").display = False
-            self.refresh_status()
+            self._finish_worker(stop)
 
     def _run_tool(self, call: dict) -> tuple[str, str | None]:
         """Coerce, validate, execute — a validation failure is feedback, not a
@@ -1092,11 +1146,7 @@ class PebbleApp(App[None]):
         started = time.perf_counter()
         try:
             stream = stream_chat(conn, model, messages, stop=stop)  # no tools, no thinking
-            while True:
-                event = await asyncio.to_thread(next, stream, _END)
-                if event is _END:
-                    break
-                kind, value = event
+            async for kind, value in _iter_stream(stream):
                 if kind == "content":
                     if gen_start is None:
                         gen_start = time.perf_counter()
@@ -1104,7 +1154,7 @@ class PebbleApp(App[None]):
                 elif kind == "usage":
                     usage = value
             if not summary.strip():
-                await self.say(Static("✗ empty summary — session left untouched", classes="error"))
+                await self._say_error("empty summary — session left untouched")
                 return
             self._record_usage(usage, gen_start)  # the summarize leg is real spend
             comp = self.session.append(
@@ -1120,11 +1170,9 @@ class PebbleApp(App[None]):
             await self.say(self._compact_card(comp))
             self.notify("compacted — the model continues from the brief")
         except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
-            await self.say(Static(f"✗ {plain(str(err))}", classes="error"))
+            await self._say_error(str(err))
         finally:
-            if self._stop is stop:  # a replaced response owns the bar now
-                self.query_one("#working").display = False
-            self.refresh_status()
+            self._finish_worker(stop)
 
     def _compact_card(self, entry: dict) -> CompactionCard:
         """The transcript's marker — a harness header (compacted turns,
@@ -1188,20 +1236,20 @@ class PebbleApp(App[None]):
             block.collapsed = not block.collapsed
 
     async def action_abort(self) -> None:
-        worker = self._worker
-        if worker is not None and not worker.is_finished:
+        if self._is_streaming():
             if self._stop is not None:
                 self._stop.set()  # the reader thread exits at its next byte
-            worker.cancel()
+            if self._worker is not None:
+                self._worker.cancel()
             await self.say(Static("[i]⏹ stopped[/]", classes="aborted"))
-        else:
-            if self.query_one("#palette", OptionList).display:
-                self._hide_palette()  # dismiss the overlay, the draft survives
-                return
-            # nothing to stop, no palette: clear the editor
-            editor = self.query_one("#prompt", PromptInput)
-            editor.load_text("")
-            self._hist_index = None  # a cleared editor starts history over
+            return
+        if self.query_one("#palette", OptionList).display:
+            self._hide_palette()  # dismiss the overlay, the draft survives
+            return
+        # nothing to stop, no palette: clear the editor
+        editor = self.query_one("#prompt", PromptInput)
+        editor.load_text("")
+        self._hist_index = None  # a cleared editor starts history over
 
 
 def main() -> None:

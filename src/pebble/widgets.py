@@ -7,7 +7,7 @@ import re
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, VerticalGroup, VerticalScroll
 from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from . import __version__
@@ -163,9 +163,11 @@ class ToolCall(Collapsible):
         )
 
 
-class CompactionCard(Vertical):
+class CompactionCard(VerticalGroup):
     """/compact's result: a harness header — compacted turns, tokens in and
-    out, never the model's words — above the brief rendered like any reply."""
+    out, never the model's words — above the brief rendered like any reply.
+    VerticalGroup (height: auto) keeps the card from collapsing to 1 row
+    and clipping _body once #transcript overflows."""
 
     def __init__(self, header: str, summary: str) -> None:
         # direct references: query_one(Static) is ambiguous when a container
