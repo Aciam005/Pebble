@@ -52,8 +52,9 @@ into every folder, sessions are kept per folder.
 | `Enter` | send prompt / run command (or highlighted palette suggestion) |
 | `Shift+Enter` | newline (needs a terminal with enhanced keyboard support, e.g. Windows Terminal) |
 | `/` | command palette (type `/` in the editor; click a row or press `Enter` to pick) |
-| `↑` / `↓` | move the palette's suggestion while it is open |
-| `Tab` | complete the command with the selected suggestion |
+| `@` | file palette (type `@` mid-prompt; `↑`/`↓` + `Tab`, `Enter` or a click inserts `@path` in place, highlighted) |
+| `↑` / `↓` | move the palette's suggestion while it is open; with it closed, browse prompt history from the first/last line (the unsent draft is restored at the bottom) |
+| `Tab` | complete the command — or the `@` path — with the selected suggestion |
 | `Ctrl+O` | expand / collapse tool output |
 | `Ctrl+T` | show / hide thinking blocks |
 | `Escape` | stop the response / close a menu |
