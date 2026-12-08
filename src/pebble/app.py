@@ -206,16 +206,29 @@ class PebbleApp(App[None]):
         self.model_conn = conn
 
     async def _replay(self) -> None:
-        """Resume legibility: prompts and replies from the root-to-leaf path
-        re-appear as plain widgets; reasoning, tool and skill history stay
-        in the file."""
+        """Resume legibility: prompts, replies, compaction cards, and tool
+        history re-appear as the widgets the live stream mounted — tool pairs
+        join by callId into collapsed cards (result text; diffs are UI-only,
+        never recorded, so a replayed card carries none). Reasoning and skill
+        history stay in the file."""
         if self.session is None:
             return
+        pending: dict[str, dict] = {}
         for entry in path_entries(self.session.entries, self.session.leaf):
             if entry["type"] == "user":
                 await self.say(UserMessage(entry["content"]))
             elif entry["type"] == "assistant" and entry.get("content"):
                 await self.say(Markdown(entry["content"]))
+            elif entry["type"] == "tool_call":
+                pending[entry["callId"]] = entry
+            elif entry["type"] == "tool_result":
+                call = pending.pop(entry.get("callId"), None)
+                # an aborted call recorded no result and mounted no card live —
+                # emitting on tool_result keeps its replay empty the same way
+                if call is not None:
+                    await self.say(ToolCall(call["name"], call["arguments"],
+                                             entry["content"],
+                                             entry.get("secs", 0.0)))
             elif entry["type"] == "compaction":
                 await self.say(self._compact_card(entry))
 
@@ -793,10 +806,12 @@ class PebbleApp(App[None]):
                     )
                     started = time.perf_counter()
                     output, diff = await asyncio.to_thread(self._run_tool, call)
-                    self.session.append("tool_result", callId=call["id"], content=output)
+                    elapsed = time.perf_counter() - started
+                    # secs rides the record so a resumed card shows the real duration
+                    self.session.append("tool_result", callId=call["id"],
+                                        content=output, secs=round(elapsed, 1))
                     await self.say(
-                        ToolCall(call["name"], call["arguments"], output,
-                                 time.perf_counter() - started, diff)
+                        ToolCall(call["name"], call["arguments"], output, elapsed, diff)
                     )
                 # this turn ended in tool calls — the next leg is a new turn,
                 # so the working bar picks a fresh phrase for the resumed stream

@@ -1064,7 +1064,7 @@ def test_tool_entries_group_into_openai_messages():
         {"type": "tool_call", "id": "t", "parentId": "a", "callId": "call_1",
          "name": "read", "arguments": "{}"},
         {"type": "tool_result", "id": "r", "parentId": "t", "callId": "call_1",
-         "content": "out"},
+         "content": "out", "secs": 0.3},
         {"type": "assistant", "id": "f", "parentId": "r", "content": "final"},
     ]
     assert session_context(entries, "f") == [
@@ -1303,6 +1303,72 @@ async def test_session_resumes_across_restarts(tmp_path, monkeypatch):
         await pilot.press("enter")
         await resumed.workers.wait_for_complete()
         assert [m["role"] for m in calls[1]] == ["system", "user", "assistant", "user"]
+
+
+async def test_resume_replays_the_tool_history(tmp_path, monkeypatch):
+    """The file is the record: a session whose work ran through tools reopens
+    with its cards, the recorded duration on each — not an amputated chat log."""
+    calls = []
+
+    def slow_run_tool(self, call):
+        time.sleep(0.12)  # a duration the 0.0s placeholder can't fake
+        return "ran", None
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        if len(calls) == 1:
+            yield ("tool_call", {"id": "call_1", "name": "bash",
+                                 "arguments": '{"command": "ls"}'})
+            yield ("usage", {"prompt_tokens": 1, "completion_tokens": 1})
+        else:
+            yield ("content", "done")
+            yield ("usage", {"prompt_tokens": 2, "completion_tokens": 1})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    monkeypatch.setattr(PebbleApp, "_run_tool", slow_run_tool)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("run it")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+    resumed = _connected_app(tmp_path / "user")
+    async with resumed.run_test() as pilot:
+        lines = [json.loads(line) for line in
+                 resumed.session.path.read_text(encoding="utf-8").splitlines()]
+        secs = next(e["secs"] for e in lines if e["type"] == "tool_result")
+        assert secs >= 0.1  # the duration rode the record
+        (card,) = resumed.query(ToolCall)
+        assert card.collapsed  # exactly as it rendered live
+        title = card._title.label.plain
+        assert "bash" in title and title.endswith(f"({secs:.1f}s)")  # the file's secs
+        assert "ran" in str(card._body.content)
+        assert "[#7ee787]" not in str(card._body.content)  # diffs never replay
+        # the card rides after the reply like live, and the context is untouched
+        assert {"role": "tool", "tool_call_id": "call_1",
+                "content": "ran"} in resumed.session.build_context()
+
+
+async def test_resume_replays_old_files_and_skips_dangling_calls(tmp_path):
+    """Pre-secs files replay with the 0.0s placeholder, and an aborted call
+    (tool_call with no result) mounts no card — live it never did either."""
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test():
+        s = app.session
+        s.append("user", content="run it")
+        s.append("assistant", content="")
+        s.append("tool_call", callId="c1", name="bash", arguments='{"command": "ls"}')
+        s.append("tool_result", callId="c1", content="ok")  # old format: no secs
+        s.append("tool_call", callId="c2", name="read", arguments='{"path": "x"}')
+        s.append("assistant", content="done")
+
+    resumed = _connected_app(tmp_path / "user")
+    async with resumed.run_test() as pilot:
+        (card,) = resumed.query(ToolCall)  # the complete pair only
+        title = card._title.label.plain
+        assert "bash" in title and title.endswith("(0.0s)")  # the placeholder
+        assert "ok" in str(card._body.content)
 
 
 async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):

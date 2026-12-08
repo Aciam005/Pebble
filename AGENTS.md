@@ -68,7 +68,13 @@ Label pass: `/name <text>` appends a record-only `label` entry and the session's
 title becomes the newest label (else the first prompt as before) — the `/sessions`
 rows and its search (the title is the search field) plus the footer's session cell
 (which showed the s-tag until now) read one human name, bare `/name` prints the
-current one, and the entry never reaches the context.
+current one, and the entry never reaches the context. Replay pass: a resumed session
+replays its tool history — `_replay` joins each `tool_call`/`tool_result` pair by
+`callId` into the same collapsed card the live stream mounted (emitting on the result
+keeps an aborted call cardless, exactly as it stayed live), `tool_result` entries
+record `secs` going forward so resumed cards show real durations (pre-secs files
+replay with the `0.0s` placeholder), and diffs stay UI-only — a replayed card carries
+result text, never a diff.
 
 
 ## Commands
@@ -84,7 +90,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), the `/name` command (a record-only label append; the footer cell reads the title), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), the `/name` command (a record-only label append; the footer cell reads the title), the resume replay of tool pairs (`_replay` joins tool_call/tool_result by callId into collapsed cards, `secs` recorded per result), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search and a gather that runs every connection in parallel (rows land per completion, caps collected per model), arrows that wrap the list ends with the window following (`_move_highlight`, shared with `/sessions`), per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json` — thinking picks and discovered caps share one dict entry per connection+model, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` (raw `data[]` entries) + `model_caps` (context/pricing extraction) + Ollama `POST {origin}/api/show` (thinking levels + `_show_context_length`: `num_ctx`, else the trained max) |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
@@ -152,7 +158,11 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   newest label first, the 48-char truncation, the entry staying out of the context;
   the flow: the palette arg pre-fill, the footer cell and its markup-safe brackets,
   bare `/name` printing the current one, the `/sessions` row + search, the restart
-  restore), `load_skills`' frontmatter
+  restore), and the replay pass (the tool pair re-rendering as a collapsed card with
+  the file's recorded `secs` on its title, the result text and never a diff, the
+  context untouched — `secs` on the hand-built tool_result ignored by the mapping —
+  and the old-format edges: a pre-secs file replaying with the `0.0s` placeholder, a
+  dangling tool_call mounting no card), `load_skills`' frontmatter
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title, the
@@ -235,7 +245,10 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   assistant message that made them; record-only types — model/thinking/usage/cd/label — stay in the
   file, not the context). Deleting a session = deleting its file. Launch resumes the newest
   file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders
-  prompts, replies, and the compaction card; reasoning and tool history stay in the file.
+  prompts, replies, compaction cards, and the tool history: each `tool_call`/`tool_result`
+  pair, joined by `callId`, mounts as the same collapsed card the live stream mounted —
+  result text and the recorded `secs`, no diff (an aborted call has no result and mounts
+  no card, live's own behavior). Reasoning and skill history stay in the file.
   shortcut: no rewind/branching UI yet — the tree format already supports it.
 - **Compaction is the other half of the gauge loop**: the bar says when to act, `/compact`
   is the act — one summarize request (`COMPACT_PROMPT`, no tools, no thinking) over
@@ -277,8 +290,8 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   `difflib.unified_diff` of pre-write vs post-write content (old side read before the
   write; `None` when nothing changed), rendered tinted on the Ctrl+O card (+green / −red
   / `@@`+headers gray, every line through `plain()` first — the markup rule holds for
-  diffs too). It is never recorded in the session file: replay rebuilds no tool cards, so
-  nothing would read it back. `test_toolcall_card_tints_the_diff` and the execute test
+  diffs too). It is never recorded in the session file: replayed cards rebuild from the
+  recorded result text, so nothing would read it back. `test_toolcall_card_tints_the_diff` and the execute test
   pin it.
 - **`bash` output is capped and spooled**: past 200 lines or ~32 KB the tool result keeps
   only the last 200 lines (the tail — failures land at the end), under a note naming the
@@ -318,7 +331,8 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   mid-text, as a command with args, or bare — appends the user's text first, then each
   named skill's content as `skill` entries at the leaf, and starts one response; `skill`
   entries map to user-role messages (a tool-role one has no assistant `tool_call` to
-  answer — servers reject that), skip the replay like tool history, and never reach the
+  answer — servers reject that), skip the replay (reasoning does too; tool history is
+  the one record type that replays, and from its own tool_call/tool_result entries), and never reach the
   system prompt. `test_skill_tokens_load_and_stream` pins the flow.
 - shortcut: no cap on tool-loop iterations — a runaway model loops until Escape; add a
   counter if it ever burns tokens in practice.

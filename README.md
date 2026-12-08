@@ -133,7 +133,9 @@ One append-only JSONL file per session, under `~/.pebble/sessions/--<cwd>--/`, o
 working directory. Every line is one entry (message, tool call or result, model or
 thinking-level switch, usage) linked to its parent — a tree, whose current leaf is the
 conversation. Launching Pebble resumes the newest session for the directory (the model
-pick comes back with it); `/new` starts a fresh file; `/cd` relocates the current session
+pick comes back with it) and replays the record — prompts, replies, and every tool
+call as the same collapsed card it rendered live (result text and real duration; the
+tinted diffs are UI-only and don't survive a restart); `/new` starts a fresh file; `/cd` relocates the current session
 into the new directory's folder, so it resumes there instead; deleting a session is
 deleting its file. `/sessions` lists every session in every folder, grouped by the working
 directory each file's own record names — the current folder first and marked, rows named
