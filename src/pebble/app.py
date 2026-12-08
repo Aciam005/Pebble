@@ -49,13 +49,14 @@ from .screens import (
     ReasoningModal,
     SessionsModal,
 )
-from .session import Session, all_sessions, load_latest, path_entries
+from .session import Session, all_sessions, load_latest, path_entries, session_context
 from .skills import SKILL_TOKEN, load_skills, skills_prompt
 from .tools import SYSTEM_PROMPT, TOOLS, TOOLS_BY_NAME, coerce, execute, validate
 from .widgets import (
     CONTEXT_LIMIT,
     THINKING_LEVELS,
     Banner,
+    CompactionCard,
     PromptInput,
     StatusBar,
     ThinkingBlock,
@@ -70,6 +71,7 @@ COMMANDS = {  # name -> help
     "/cd": "change working directory",
     "/connect": "add an API connection",
     "/context": "show what the model sees",
+    "/compact": "summarize the session so far",
     "/models": "pick from all connections",
     "/sessions": "resume a past session",
     "/thinking": "pick thinking level",
@@ -78,6 +80,15 @@ COMMANDS = {  # name -> help
 }
 
 _ARG_COMMANDS = frozenset({"/cd"})  # picking inserts "<cmd> " so the user types the arg
+
+COMPACT_PROMPT = (
+    "You are compacting a coding agent session. Summarize the conversation "
+    "into a state-of-the-work brief the same agent continues from in a fresh "
+    "context. Cover: the task and its status, key decisions and why, files "
+    "touched and what changed in each, open threads and next steps, and any "
+    "constraints the user set. Keep file paths verbatim. Be terse and "
+    "factual — no preamble."
+)
 
 _END = object()  # sentinel: stream_chat is exhausted
 
@@ -111,6 +122,7 @@ class PebbleApp(App[None]):
         self.cost_usd = 0.0  # session spend since /new — priced models only
         self.tok_s: float | None = None  # last response's generation speed
         self.ctx_tokens: int | None = None  # last request's context size (footer bar)
+        self._compact_toasted = False  # the amber-gauge suggestion fires once per session
         self._worker = None
         self._stop: threading.Event | None = None
         self._palette_names: list[str] = []  # the palette's real commands, by row
@@ -167,6 +179,7 @@ class PebbleApp(App[None]):
         self.session = session
         self.tokens_in, self.tokens_out, self.tok_s, self.cost_usd = session.usage_totals()
         self.ctx_tokens = session.last_prompt_tokens()
+        self._compact_toasted = False  # the suggestion is once per session
         self._restore_model()
         await self._replay()
         if len(session.entries) > 1:  # more than the metadata line = resumed
@@ -202,6 +215,8 @@ class PebbleApp(App[None]):
                 await self.say(UserMessage(entry["content"]))
             elif entry["type"] == "assistant" and entry.get("content"):
                 await self.say(Markdown(entry["content"]))
+            elif entry["type"] == "compaction":
+                await self.say(self._compact_card(entry))
 
     # -- transcript -------------------------------------------------------
 
@@ -242,6 +257,16 @@ class PebbleApp(App[None]):
             # unknown prices show —, never a fake $0.00
             cost_usd=self.cost_usd if priced else None,
         )
+        self._suggest_compact(caps.get("contextLength") or CONTEXT_LIMIT)
+
+    def _suggest_compact(self, limit: int) -> None:
+        """The gauge's own amber state points at /compact — once per session;
+        the bar stays the standing signal and a surprise auto-compaction
+        would erode trust, so this only suggests the command."""
+        if self._compact_toasted or not self.ctx_tokens or self.ctx_tokens < limit * 0.5:
+            return
+        self._compact_toasted = True
+        self.notify("context past half — /compact summarizes the session so far")
 
     # -- input ------------------------------------------------------------
 
@@ -412,6 +437,18 @@ class PebbleApp(App[None]):
                 self.notify("a response is streaming — escape to stop it first", severity="error")
                 return
             self.run_worker(self._sessions_flow())
+        elif name == "/compact":
+            if not self._require_model():
+                return
+            if self._worker is not None and not self._worker.is_finished:
+                # a mid-stream compaction would race the in-flight reply's leg
+                self.notify("a response is streaming — escape to stop it first", severity="error")
+                return
+            cut = self._compact_boundary()
+            if cut is None:
+                self.notify("nothing to compact yet", severity="error")
+                return
+            self._start_worker(self._compact_flow(cut), f"compact · {self.model}")
         elif name == "/new":
             await self._reset_transcript()
             remembered = load_last_model(self.user_dir)
@@ -427,6 +464,7 @@ class PebbleApp(App[None]):
             self.cost_usd = 0.0
             self.tok_s = None
             self.ctx_tokens = None
+            self._compact_toasted = False
             self.apply_thinking_level()
             self.notify(f"new session {self.session.name}")
         elif name == "/cd":
@@ -598,13 +636,20 @@ class PebbleApp(App[None]):
         text before it)."""
         if prompt is not None:
             self.session.append("user", content=prompt)
+        self._start_worker(self._respond(), random.choice(self._spinner_texts))
+
+    def _start_worker(self, coro, label: str) -> None:
+        """One streaming worker on the response group: stop the previous
+        stream, arm the fresh stop event, show the working bar with its
+        label. Escape aborts whatever runs here; a replaced response owns
+        the bar."""
         if self._stop is not None:
             self._stop.set()  # a replaced response stops reading its old stream
         self._stop = threading.Event()
         working = self.query_one("#working", WorkingLine)
-        working.set_label(random.choice(self._spinner_texts))
+        working.set_label(label)
         working.display = True
-        self._worker = self.run_worker(self._respond(), group="response", exclusive=True)
+        self._worker = self.run_worker(coro, group="response", exclusive=True)
 
     def system_message(self) -> dict:
         """The system prompt plus the project's AGENTS.md, re-read each turn —
@@ -825,6 +870,91 @@ class PebbleApp(App[None]):
             tokPerSec=None if tok_s is None else round(tok_s, 1),
             costUsd=None if cost is None else round(cost, 8),
         )
+
+    # -- compaction ----------------------------------------------------------
+
+    def _compact_boundary(self) -> int | None:
+        """Index into the root-to-leaf path of the first KEPT entry: the last
+        user entry (the current exchange stays verbatim), else the last
+        assistant entry (a one-prompt marathon summarizes its tool loop,
+        keeping the final reply). Both are protocol-safe slice starts —
+        never mid tool_call/tool_result pair, which servers reject. None =
+        nothing above the boundary worth summarizing."""
+        path = path_entries(self.session.entries, self.session.leaf)
+        for kind in ("user", "assistant"):
+            cut = max((j for j, e in enumerate(path) if e["type"] == kind), default=None)
+            if cut is not None and any(e["type"] in ("user", "assistant") for e in path[:cut]):
+                return cut
+        return None
+
+    async def _compact_flow(self, cut: int) -> None:
+        """Worker: /compact — one summarize request over everything below the
+        boundary, then a compaction entry that becomes the context's new
+        root. All-or-nothing: entries land only on a complete, non-empty
+        brief — an abort or error leaves the session exactly as it was, and
+        the pre-compaction path survives in the file for a future rewind."""
+        conn, model = self.model_conn, self.model
+        stop = self._stop  # identity: only the current response may hide the bar
+        path = path_entries(self.session.entries, self.session.leaf)
+        summarized = path[:cut]
+        messages = (
+            [{"role": "system", "content": COMPACT_PROMPT}]
+            + session_context(summarized, summarized[-1]["id"])
+            + [{"role": "user", "content": "Write the brief now."}]
+        )
+        summary = ""
+        usage: dict | None = None
+        gen_start: float | None = None
+        started = time.perf_counter()
+        try:
+            stream = stream_chat(conn, model, messages, stop=stop)  # no tools, no thinking
+            while True:
+                event = await asyncio.to_thread(next, stream, _END)
+                if event is _END:
+                    break
+                kind, value = event
+                if kind == "content":
+                    if gen_start is None:
+                        gen_start = time.perf_counter()
+                    summary += value
+                elif kind == "usage":
+                    usage = value
+            if not summary.strip():
+                await self.say(Static("✗ empty summary — session left untouched", classes="error"))
+                return
+            self._record_usage(usage, gen_start)  # the summarize leg is real spend
+            comp = self.session.append(
+                "compaction",
+                summary=summary,
+                keptFrom=path[cut]["id"],
+                turns=sum(1 for e in summarized if e["type"] == "user"),
+                tok=(usage or {}).get("completion_tokens"),
+                inTok=(usage or {}).get("prompt_tokens"),
+                secs=round(time.perf_counter() - started, 1),
+            )
+            self.ctx_tokens = comp["tok"]  # the gauge reads the new root until the next leg
+            await self.say(self._compact_card(comp))
+            self.notify("compacted — the model continues from the brief")
+        except (OSError, ValueError) as err:  # unreachable / bad JSON / HTTP error
+            await self.say(Static(f"✗ {plain(str(err))}", classes="error"))
+        finally:
+            if self._stop is stop:  # a replaced response owns the bar now
+                self.query_one("#working").display = False
+            self.refresh_status()
+
+    def _compact_card(self, entry: dict) -> CompactionCard:
+        """The transcript's marker — a harness header (compacted turns,
+        tokens in → out) above the brief rendered like any normal reply;
+        nothing to reveal, nothing to toggle."""
+        def count(value: object) -> str:
+            return "—" if value is None else f"{value:,}"
+
+        turns = entry.get("turns") or 0
+        label = (
+            f"⧗ compacted {turns} turn{'' if turns == 1 else 's'} — "
+            f"{count(entry.get('inTok'))} tok in → {count(entry.get('tok'))} tok out"
+        )
+        return CompactionCard(label, entry.get("summary") or "")
 
     # -- mouse selection -----------------------------------------------------
 

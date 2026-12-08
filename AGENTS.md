@@ -58,7 +58,12 @@ heading) never steals the arrows (`can_focus = False`, the palette's own trick),
 the modal menu fits its own children (`max-height: 16` → `18` — the 3-row bordered
 search Input had pushed the 8-row list over the menu's border, so the scroll-follow
 window counted rows the user couldn't cleanly see and the highlight looked one row
-short of the list).
+short of the list). Compaction pass: `/compact` asks the model to summarize the session
+so far into a state-of-the-work brief (task, decisions, files touched, open threads) and
+continues the same session on top of it — one `compaction` entry becomes the context's new
+root (the current exchange stays verbatim), the transcript gains a `⧗ compacted N turns —
+X tok in → Y tok out` header over the brief rendered like any normal reply, the footer gauge
+drops to the brief's size, and the amber gauge suggests the command once per session.
 
 
 ## Commands
@@ -74,14 +79,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 
 | File | Role |
 |---|---|
-| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
+| `src/pebble/app.py` | The app: layout, keybindings, command palette, the `/connect` / `/models` / `/thinking` / `/sessions` / `/compact` workers, the `/context` rows, the agent loop (`_respond`: stream → validate + execute tools → feed back → resume, `_keep_bottom` following the transcript each event while it still follows), the compaction flow (`_compact_boundary` picks the protocol-safe kept tail, `_compact_flow` summarizes and appends all-or-nothing, `_compact_card` renders the harness header — tokens in → out — over the brief like any reply, `_start_worker` is the shared stream scaffold, `_suggest_compact` fires the amber toast), the working bar's show/hide and its live `tool · detail` label while a call runs, the footer restore on mount (usage totals + the context bar), the caps cache (`_models_flow` saves the gather's caps, `_resolve_model_levels` merges the show context, `_record_usage` prices each leg into `costUsd`), the session switch (`_switch_session`: another folder chdirs, the abandoned session stays put), and the select-to-copy handler |
 | `src/pebble/screens.py` | Modal screens: `/connect` profile picker + credentials form, `/models` picker with type-to-filter search and a gather that runs every connection in parallel (rows land per completion, caps collected per model), arrows that wrap the list ends with the window following (`_move_highlight`, shared with `/sessions`), per-model thinking-levels picker, `/sessions` picker (folder headings + name search), `/context` category breakdown |
 | `src/pebble/connections.py` | Connection profiles (`PROFILES`) + storage (`~/.pebble/connections.json`, `~/.pebble/model_prefs.json` — thinking picks and discovered caps share one dict entry per connection+model, `~/.pebble/last_model.json`, `~/.pebble/spinner_texts.json`) + `GET {base}/models` (raw `data[]` entries) + `model_caps` (context/pricing extraction) + Ollama `POST {origin}/api/show` (thinking levels + `_show_context_length`: `num_ctx`, else the trained max) |
 | `src/pebble/chat.py` | The chat request: `reasoning_effort` resolution + `stream_chat`, a blocking generator of `("reasoning" / "content" / "tool_call" / "usage", value)` SSE events |
 | `src/pebble/tools.py` | The agent's tools: `SYSTEM_PROMPT` (shell guidance built per platform — the same branch `bash` uses) + `TOOLS` schemas (data) + `coerce` / `validate` / `execute` — validation failure is feedback, not a crash; `execute` returns `(result, diff)`, the diff feeding only the ToolCall card; `bash` runs PowerShell on win32, `/bin/sh` elsewhere, caps its result (last 200 lines / 32 KB, the full text spooled to a temp file the note tells the model to `read` back), and tree-kills within a tick of the response's stop event |
-| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages; `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar; `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
+| `src/pebble/session.py` | Sessions: one append-only JSONL file per session (a tree of `id`/`parentId` entries), `buildContext()` walks leaf → root into OpenAI messages — the nearest `compaction` entry is the walk's new root (its summary → one user message, entries above its `keptFrom` boundary stay in the file); `move` relocates the file on `/cd`; `usage_totals()` restores the footer on resume (usage entries carry `tokPerSec` and `costUsd`) and `last_prompt_tokens()` feeds the context bar (a compaction's `tok` is the gauge until the next request); `cwd`/`title` read the record for the sessions menu, which `all_sessions()` gathers grouped by folder |
 | `src/pebble/skills.py` | Skills: `load_skills` scans `~/.pebble/skills/*/SKILL.md` (frontmatter `name`/`description`, the folder name drives the command; broken folders never block a boot), `skills_prompt` renders the system prompt's title/description/path index, `SKILL_TOKEN` is how a prompt names one |
-| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
+| `src/pebble/widgets.py` | Transcript/editor/status widgets (`Transcript` — the scrolling feed: `follow` recomputed from scroll position, the Jump to Bottom button docked bottom-right inside it, `Banner` rendering `__version__`, `UserMessage`, `WorkingLine`, `ThinkingBlock`, `ToolCall` — the Ctrl+O card, tinting edit/write diffs via `diff_markup`, `CompactionCard` — `/compact`'s harness header (tokens in → out) over the brief rendered like any reply, `PromptInput`, `StatusBar` + `context_bar` — the gauge runs against the model's discovered limit, the 500k peg only when a provider exposes none; the cost cell is the session's real spend, `—` when unpriced) + the `plain()` markup escape every arbitrary string passes through, and the generic `THINKING_LEVELS` |
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
@@ -131,7 +136,14 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   coercion/validation/execution (`execute`'s `(result, diff)` return with the edit/write
   diffs, `_cap`'s last-200/32 KB + spool, `_bash`'s stop-event kill, the platform-named
   `SYSTEM_PROMPT`), the session tree (including `usage_totals`,
-  `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), `load_skills`' frontmatter
+  `last_prompt_tokens`, `cwd`/`title`, `all_sessions`), the compaction pass (the walk
+  stopping at the nearest entry with the kept tail verbatim and a corrupt boundary
+  degrading, the gauge reading the summary's `tok`, the `/compact` flow — the fixed-prompt
+  no-tools summarize call, the entry's fields, the `⧗` header + brief card, the gauge
+  drop, the next
+  request leading with the brief — the marathon fallback, the mid-stream refusal, the
+  all-or-nothing abort, the once-per-session amber suggestion, and the card + gauge +
+  brief restoring across a restart), `load_skills`' frontmatter
   parsing and skip rules, `skill` entries mapping to user-role messages, the context bar's fill and
   thresholds, `user_dir`'s `~/.pebble` default, and the markup
   escape (`plain()`'s parser round-trip, the truncated-bracket `ToolCall` title, the
@@ -213,9 +225,34 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
   `buildContext()` walks leaf → root into OpenAI messages (tool_call entries group into the
   assistant message that made them; record-only types — model/thinking/usage/cd — stay in the
   file, not the context). Deleting a session = deleting its file. Launch resumes the newest
-  file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders only
-  prompts and replies; reasoning and tool history stay in the file.
+  file for the cwd — the recorded model pick comes back with it, and `_replay` re-renders
+  prompts, replies, and the compaction card; reasoning and tool history stay in the file.
   shortcut: no rewind/branching UI yet — the tree format already supports it.
+- **Compaction is the other half of the gauge loop**: the bar says when to act, `/compact`
+  is the act — one summarize request (`COMPACT_PROMPT`, no tools, no thinking) over
+  everything below a protocol-safe boundary, then a single `compaction` entry
+  (`summary`/`keptFrom`/`turns`/`tok`/`inTok`/`secs`) appended after the leg's `usage`.
+  All-or-nothing: entries land only on a complete, non-empty brief — an abort, an error,
+  or an empty summary leaves the file as it was, and the pre-compaction path survives for
+  a future rewind. The boundary is the last `user` entry, else the last `assistant` one
+  (a one-prompt marathon summarizes its tool loop, keeping the final reply) — never mid
+  tool_call/tool_result pair, which servers reject. `session_context` stops at the
+  nearest compaction: the summary maps to one user message (the skill precedent), the
+  `keptFrom` tail rides verbatim on top; `last_prompt_tokens` walks reversed so the
+  entry's `tok` is the gauge until the next request measures the truth — the summarize
+  leg's own prompt tokens are the OLD context and must never pin the bar red. The card is
+  a normal message: `CompactionCard` — a harness header (`⧗ compacted N turns — X tok in →
+  Y tok out`, built from the entry's `inTok`/`tok`, never the model's words) above the
+  brief as a `Markdown` body, so nothing to reveal and no Ctrl+O; replay re-renders it.
+  The flow rides the shared `_start_worker` scaffold (Escape aborts it like any response,
+  and a mid-stream `/compact` is refused the way `/sessions` is), and the amber gauge
+  (≥ 50% of the model's limit) suggests `/compact` once per session — auto-compaction
+  stays off: a surprise summarize mid-task erodes trust. `test_compact_summarizes_and_continues`
+  pins the flow, `test_session_context_stops_at_the_compaction` the walk,
+  `test_compact_marathon_keeps_the_final_reply` the fallback,
+  `test_compact_aborts_without_touching_the_session` the all-or-nothing,
+  `test_amber_gauge_suggests_compact_once` the suggestion, and
+  `test_compact_survives_a_restart` the restore.
 - **Coercion before validation, rejection is feedback**: the schema is the single source of
   truth — coerce what's forgivable (`"50"` → `50`, `"true"` → `true`, lone value → one-item
   array, null optional dropped), then validate; a failure becomes a terse tool result

@@ -8,9 +8,9 @@ that path — not the file — is what the model sees.
 
 Entry types recorded now: session (metadata), user, assistant, tool_call,
 tool_result, skill (a loaded skill's instructions — they DO reach the
-context), model / thinking (switches, record-only), usage, cd (a /cd
-relocation, record-only). Reserved for later phases: label, compaction,
-extension.
+context), compaction (a /compact brief — the context's new root), model /
+thinking (switches, record-only), usage, cd (a /cd relocation, record-only).
+Reserved for later phases: label, extension.
 """
 
 from __future__ import annotations
@@ -124,9 +124,16 @@ class Session:
     def last_prompt_tokens(self) -> int | None:
         """The context size of the last request served — the API's own
         count, for the footer bar. Not a running total: the last request
-        is the context."""
-        usage = [e for e in self.entries if e["type"] == "usage"]
-        return usage[-1].get("promptTokens") if usage else None
+        is the context. A compaction is the context's new root, so its
+        summary size is the gauge until the next request measures the
+        real thing (the summarize leg's own prompt tokens are the OLD
+        context and must never pin the bar red)."""
+        for entry in reversed(self.entries):
+            if entry["type"] == "usage":
+                return entry.get("promptTokens")
+            if entry["type"] == "compaction":
+                return entry.get("tok")
+        return None
 
 
 def load_latest(user_dir: Path, cwd: Path) -> Session | None:
@@ -171,11 +178,30 @@ def session_context(entries: list[dict], leaf: str | None) -> list[dict]:
     group into the assistant message that made them, tool_result entries
     become role:'tool' replies, skill entries become user-role messages (a
     tool-role one would have no assistant tool_call to answer — servers
-    reject that). Everything record-only stays in the file, not the
-    context."""
-    messages: list[dict] = []
+    reject that). The nearest compaction entry is the context's new root:
+    its summary becomes one user message and everything above its keptFrom
+    boundary stays in the file, not the context. Everything record-only
+    stays in the file, not the context."""
+    path = path_entries(entries, leaf)
+    head: list[dict] = []
+    for index in range(len(path) - 1, -1, -1):  # leaf → root: the nearest compaction wins
+        entry = path[index]
+        if entry["type"] == "compaction":
+            head = [
+                {
+                    "role": "user",
+                    "content": "[session compacted — brief of the conversation so far]\n"
+                    + (entry.get("summary") or ""),
+                }
+            ]
+            kept = entry.get("keptFrom")
+            cut = next((j for j, e in enumerate(path) if e["id"] == kept), None)
+            # a corrupt boundary degrades to keeping only post-compaction turns
+            path = path[cut:] if cut is not None and cut < index else path[index + 1:]
+            break
+    messages: list[dict] = head
     assistant: dict | None = None
-    for entry in path_entries(entries, leaf):
+    for entry in path:
         kind = entry["type"]
         if kind == "user":
             messages.append({"role": "user", "content": entry["content"]})

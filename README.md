@@ -12,7 +12,9 @@ real, their results feeding back into the stream. Sessions are append-only JSONL
 `/cd` moves the working directory (the current session moves with it), and `/sessions`
 resumes any past session from a menu grouped by working folder (the current one first).
 `/thinking` picks
-the level from a menu, `/context` shows what the model sees. Skills — folders in
+the level from a menu, `/context` shows what the model sees, and `/compact` summarizes the
+session so far into a brief the model continues from — the footer's amber gauge suggests it.
+Skills — folders in
 `~/.pebble/skills/` — become `/skill:<name>` commands, and the model can load them itself
 from the system prompt's index. While the model works, a
 spinning-diamond bar (a random phrase from `~/.pebble/spinner_texts.json`) runs above the

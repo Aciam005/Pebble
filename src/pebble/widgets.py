@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, VerticalScroll
-from textual.widgets import Button, Collapsible, Static, TextArea
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from . import __version__
 
@@ -155,6 +155,18 @@ class ToolCall(Collapsible):
             collapsed=True,
             classes="tool",
         )
+
+
+class CompactionCard(Vertical):
+    """/compact's result: a harness header — compacted turns, tokens in and
+    out, never the model's words — above the brief rendered like any reply."""
+
+    def __init__(self, header: str, summary: str) -> None:
+        # direct references: query_one(Static) is ambiguous when a container
+        # holds several — hold the child you assert on
+        self._head = Static(header, classes="compact-head")
+        self._body = Markdown(summary)
+        super().__init__(self._head, self._body, classes="compaction")
 
 
 CONTEXT_LIMIT = 500_000  # the fallback peg — a model's discovered limit (model_prefs) wins

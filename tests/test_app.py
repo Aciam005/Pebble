@@ -51,6 +51,7 @@ from pebble.tools import (
 )
 from pebble.widgets import (
     Banner,
+    CompactionCard,
     StatusBar,
     ThinkingBlock,
     ToolCall,
@@ -1314,6 +1315,329 @@ async def test_new_starts_a_fresh_session_file(tmp_path, monkeypatch):
         assert app.tokens_in == 0
         assert app.session.last_model() is not None  # the pick carries over
         assert app.session.last_model()["model"] == "gpt-oss:20b"
+
+
+# -- compaction: /compact, the new context root, the amber suggestion ----
+
+
+def test_session_context_stops_at_the_compaction():
+    entries = [
+        {"type": "session", "id": "root", "parentId": None},
+        {"type": "user", "id": "u1", "parentId": "root", "content": "a"},
+        {"type": "assistant", "id": "a1", "parentId": "u1", "content": "r1"},
+        {"type": "user", "id": "u2", "parentId": "a1", "content": "b"},
+        {"type": "assistant", "id": "a2", "parentId": "u2", "content": "r2"},
+        {"type": "compaction", "id": "c1", "parentId": "a2", "summary": "the brief",
+         "keptFrom": "u2"},
+        {"type": "user", "id": "u3", "parentId": "c1", "content": "c"},
+        {"type": "assistant", "id": "a3", "parentId": "u3", "content": "r3"},
+    ]
+    messages = session_context(entries, "a3")
+    assert messages[0] == {
+        "role": "user",
+        "content": "[session compacted — brief of the conversation so far]\nthe brief",
+    }
+    # keptFrom: the current exchange stays verbatim, the older turns are gone
+    assert messages[1:] == [
+        {"role": "user", "content": "b"},
+        {"role": "assistant", "content": "r2"},
+        {"role": "user", "content": "c"},
+        {"role": "assistant", "content": "r3"},
+    ]
+
+    # a missing or corrupt boundary degrades to keeping only post-compaction turns
+    for kept in (None, "gone"):
+        broken = [dict(e, keptFrom=kept) if e["id"] == "c1" else e for e in entries]
+        assert session_context(broken, "a3")[1:] == [
+            {"role": "user", "content": "c"},
+            {"role": "assistant", "content": "r3"},
+        ]
+
+    # a second compaction wins: its brief replaces the first, the walk stops there
+    twice = entries + [
+        {"type": "compaction", "id": "c2", "parentId": "a3", "summary": "brief 2",
+         "keptFrom": "u3"},
+        {"type": "user", "id": "u4", "parentId": "c2", "content": "d"},
+    ]
+    messages = session_context(twice, "u4")
+    assert messages[0]["content"].endswith("brief 2")
+    assert [m["content"] for m in messages[1:]] == ["c", "r3", "d"]
+
+
+def test_last_prompt_tokens_reads_the_compaction(tmp_path):
+    session = Session.create(tmp_path / "user", tmp_path)
+    assert session.last_prompt_tokens() is None
+    session.append("usage", promptTokens=9_000, completionTokens=5)
+    session.append("compaction", summary="brief", turns=1, tok=1_200, secs=0.1)
+    # the new root, never the summarize leg's own (huge) prompt tokens
+    assert session.last_prompt_tokens() == 1_200
+    session.append("usage", promptTokens=1_400, completionTokens=5)
+    assert session.last_prompt_tokens() == 1_400  # the next request measures the truth
+
+
+async def test_compact_summarizes_and_continues(tmp_path, monkeypatch):
+    calls = []
+    seen_tools = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        seen_tools.append(tools)
+        yield ("content", f"reply {len(calls)}")
+        yield ("usage", {"prompt_tokens": 9_000, "completion_tokens": 5})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("first")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        editor.load_text("second")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        # the summarize call: the fixed prompt, the history below the
+        # boundary, no tools, and the closing instruction
+        compact_messages = calls[2]
+        assert compact_messages[0]["role"] == "system"
+        assert compact_messages[0]["content"].startswith("You are compacting")
+        assert seen_tools[2] is None
+        assert compact_messages[-1] == {"role": "user", "content": "Write the brief now."}
+        assert [m["content"] for m in compact_messages[1:-1]] == ["first", "reply 1"]
+
+        # the entry: the boundary keeps the current exchange verbatim
+        comp = next(e for e in reversed(app.session.entries) if e["type"] == "compaction")
+        assert comp["summary"] == "reply 3"
+        assert comp["turns"] == 1  # the summarized user entries
+        assert comp["tok"] == 5
+        assert comp["inTok"] == 9_000  # the summarize leg's own prompt
+        assert comp["keptFrom"] == next(
+            e["id"] for e in reversed(app.session.entries) if e["type"] == "user"
+        )
+        # the card: a harness header (tokens in → out) over the brief
+        # rendered like any normal reply — no ToolCall, nothing to reveal
+        card = app.query_one(CompactionCard)
+        header = str(card._head.content)
+        assert "⧗ compacted 1 turn" in header
+        assert "9,000 tok in → 5 tok out" in header
+        assert card._body.source == "reply 3"
+        assert not app.query(ToolCall)
+        assert app.query_one("#working", WorkingLine).display is False
+        assert any("compacted" in n.message for n in app._notifications)
+
+        # the gauge reads the new root: the summarize leg's own prompt tokens
+        # (the old context) never pin the bar — and the leg still tallies
+        assert app.ctx_tokens == 5
+        assert "5/500k" in str(app.query_one(".ctx", Static).content)
+        assert app.tokens_in == 27_000 and app.tokens_out == 15
+
+        # the model continues on top of the brief: the next request leads
+        # with it, keeps the current exchange, drops the rest
+        editor.load_text("third")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        follow = calls[3]
+        assert follow[0]["content"].startswith("You are an expert coding assistant")
+        assert follow[1]["content"].startswith("[session compacted")
+        assert "reply 3" in follow[1]["content"]
+        assert [m["content"] for m in follow[2:]] == ["second", "reply 2", "third"]
+
+
+async def test_compact_marathon_keeps_the_final_reply(tmp_path, monkeypatch):
+    # one prompt, then a tool marathon: the boundary falls back to the last
+    # assistant entry — the summarize request carries the whole loop, the
+    # final reply stays verbatim
+    calls = []
+    seen_tools = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        seen_tools.append(tools)
+        yield ("content", "the brief")
+        yield ("usage", {"prompt_tokens": 9_000, "completion_tokens": 1_200})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        s = app.session
+        s.append("user", content="fix the tests")
+        s.append("assistant", content="")
+        s.append("tool_call", callId="c1", name="bash", arguments='{"command": "ls"}')
+        s.append("tool_result", callId="c1", content="ok")
+        s.append("assistant", content="done")
+        final_id = s.leaf
+
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+        comp = next(e for e in reversed(s.entries) if e["type"] == "compaction")
+        assert comp["keptFrom"] == final_id
+        assert comp["turns"] == 1
+        # the summarize request carried the marathon, tool traffic included
+        assert seen_tools[0] is None
+        assert [m["role"] for m in calls[0]] == ["system", "user", "assistant", "tool", "user"]
+        # the next request: the brief + the kept final reply, nothing else
+        editor.load_text("next")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert [m["role"] for m in calls[1]] == ["system", "user", "assistant", "user"]
+        assert calls[1][2]["content"] == "done"
+
+
+async def test_compact_refused_while_a_response_streams(tmp_path, monkeypatch):
+    release = threading.Event()
+
+    def held(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)
+        yield ("content", "done")
+
+    monkeypatch.setattr("pebble.app.stream_chat", held)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert any("a response is streaming" in n.message for n in app._notifications)
+        assert not [e for e in app.session.entries if e["type"] == "compaction"]
+
+        await pilot.press("escape")
+        for _ in range(100):  # the abort row mounts asynchronously
+            if app.query(".aborted"):
+                break
+            await pilot.pause(0.02)
+        release.set()
+        await app.workers.wait_for_complete()
+
+
+async def test_compact_with_nothing_to_summarize(tmp_path):
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert any("nothing to compact" in n.message for n in app._notifications)
+        assert not [e for e in app.session.entries if e["type"] == "compaction"]
+
+
+async def test_compact_aborts_without_touching_the_session(tmp_path, monkeypatch):
+    release = threading.Event()
+
+    def held(conn, model, messages, effort=None, stop=None, tools=None):
+        release.wait(timeout=5)
+        yield ("content", "a brief")
+        yield ("usage", {"prompt_tokens": 100, "completion_tokens": 3})
+
+    monkeypatch.setattr("pebble.app.stream_chat", held)
+    app = _connected_app(tmp_path / "user")
+    async with app.run_test() as pilot:
+        s = app.session
+        s.append("user", content="first")
+        s.append("assistant", content="reply")
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.query_one("#working", WorkingLine).display is True
+
+        await pilot.press("escape")
+        for _ in range(100):  # the abort row mounts asynchronously
+            if app.query(".aborted"):
+                break
+            await pilot.pause(0.02)
+        assert len(app.query(".aborted")) == 1
+        release.set()
+        await app.workers.wait_for_complete()
+        # all-or-nothing: no compaction, no summarize usage — the file is as it was
+        assert not [e for e in s.entries if e["type"] == "compaction"]
+        assert not [e for e in s.entries if e["type"] == "usage"]
+        assert app.query_one("#working", WorkingLine).display is False
+
+
+async def test_amber_gauge_suggests_compact_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "pebble.app.stream_chat",
+        lambda conn, model, messages, effort=None, stop=None, tools=None: iter(
+            [
+                ("content", "Hello there."),
+                ("usage", {"prompt_tokens": 60_000, "completion_tokens": 2}),
+            ]
+        ),
+    )
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    save_model_caps(user_dir, "https://ollama.com/v1", "gpt-oss:20b",
+                    {"contextLength": 16_000})
+    app = _connected_app(user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("hi")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert "60k/16k" in str(app.query_one(".ctx", Static).content)
+
+        # amber: the gauge itself suggests the command — once, never nagging
+        assert len([n for n in app._notifications if "/compact" in n.message]) == 1
+        editor.load_text("again")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert len([n for n in app._notifications if "/compact" in n.message]) == 1
+
+
+async def test_compact_survives_a_restart(tmp_path, monkeypatch):
+    calls = []
+
+    def fake(conn, model, messages, effort=None, stop=None, tools=None):
+        calls.append([dict(m) for m in messages])
+        yield ("content", f"reply {len(calls)}")
+        yield ("usage", {"prompt_tokens": 9_000, "completion_tokens": 5})
+
+    monkeypatch.setattr("pebble.app.stream_chat", fake)
+    user_dir = tmp_path / "user"
+    app = _connected_app(user_dir)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt", TextArea)
+        editor.load_text("first")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        editor.load_text("second")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        editor.load_text("/compact")
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+
+    resumed = _connected_app(user_dir)
+    async with resumed.run_test() as pilot:
+        # the gauge restores from the compaction, not the summarize leg's prompt
+        assert resumed.ctx_tokens == 5
+        # the card replays — the marker survives restarts like any turn
+        assert "⧗ compacted" in str(resumed.query_one(CompactionCard)._head.content)
+        # and the context is the brief plus the kept exchange
+        assert resumed.session.build_context() == [
+            {"role": "user",
+             "content": "[session compacted — brief of the conversation so far]\nreply 3"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "reply 2"},
+        ]
+        editor = resumed.query_one("#prompt", TextArea)
+        editor.load_text("next")
+        await pilot.press("enter")
+        await resumed.workers.wait_for_complete()
+        follow = calls[3]
+        assert [m["role"] for m in follow] == ["system", "user", "user", "assistant", "user"]
+        assert follow[1]["content"].startswith("[session compacted")
 
 
 # -- skills: the index, /skill: commands, inline tokens ----------------------
