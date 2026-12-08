@@ -83,6 +83,19 @@ Markdown {
     color: #7d8590;
 }
 
+/* /compact's card: the harness header dims above a normal-looking reply —
+   the body is a Markdown child, so the global Markdown margin rule would
+   push it off its header; the card's own margin separates the block. */
+.compaction {
+    margin: 1 0;
+}
+.compaction .compact-head {
+    color: #8b93a1;
+}
+.compaction Markdown {
+    margin: 0;
+}
+
 /* Slash-command palette (appears above the editor while typing '/…'). */
 #palette {
     height: auto;
