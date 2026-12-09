@@ -149,3 +149,12 @@ relocates it, unlike `/cd`). shortcut: no rewind/branching UI yet — the tree f
 ```
 uv run pytest
 ```
+
+## Docs
+
+Contributor docs live in [`docs/`](docs/README.md) — start at
+[`docs/overview.md`](docs/overview.md) for the big picture, `docs/mechanics/` for how
+each subsystem works, `docs/pitfalls.md` + `docs/decisions.md` for the invariants and
+the "why" before changing code, and `docs/technical/` for formats, storage, providers,
+tests, and styles. `AGENTS.md` stays the authoritative source for invariants and
+commands; the docs explain and link to it.
