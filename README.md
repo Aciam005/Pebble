@@ -1,6 +1,6 @@
 # Pebble
 
-<img src="https://github.com/Aciam005/Pebble/blob/main/mascot.png" alt="Agent-067" style="width:50%; height:auto;">
+<img src="https://github.com/Aciam005/Pebble/blob/main/mascot.png" alt="Agent-067" style="width:30%; height:auto;">
 
 Agent-067
 
