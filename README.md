@@ -1,7 +1,7 @@
 # Pebble
 Agent-067
 
-Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
+Pebble is becoming an **actual coding agent TUI**, built with [Textual](https://github.com/Textualize/textual).
 Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections through
 provider profiles (a custom endpoint, or [Ollama](https://docs.ollama.com/api/introduction)
 with its cloud URL `https://ollama.com/v1` prefilled), prompts stream replies from
