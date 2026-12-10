@@ -1,6 +1,6 @@
 # Pebble
 
-![Agent-067](https://github.com/Aciam005/Pebble/blob/main/mascot.png){width=200}
+<img src="[image-url](https://github.com/Aciam005/Pebble/blob/main/mascot.png)" alt="Agent-067" style="width:50%; height:auto;">
 
 Agent-067
 
