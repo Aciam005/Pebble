@@ -27,7 +27,6 @@ Contributor documentation for Pebble, the Pi-inspired coding agent TUI built on
   These docs explain, quote, and link to it; where they ever disagree, `AGENTS.md` wins
   and the doc gets fixed.
 - Every feature/fix pass that bumps `__version__` also sweeps `docs/` for stale references.
-- The docs plan lives in [TO-DO.md](../TO-DO.md).
 
 ## Index
 
