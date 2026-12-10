@@ -1,4 +1,7 @@
 # Pebble
+
+!![Agent-067](https://github.com/Aciam005/Pebble/blob/main/mascot.png)
+
 Agent-067
 
 Pebble is becoming an **actual coding agent TUI**, built with [Textual](https://github.com/Textualize/textual).
