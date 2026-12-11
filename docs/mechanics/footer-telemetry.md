@@ -1,65 +1,53 @@
-# Mechanics — footer telemetry
+# Mechanics — Footer Telemetry
 
-The one-line `StatusBar` at the bottom (`src/pebble/widgets.py:201`) shows the session,
-model, token totals, speed, cost, the context gauge, and the cwd. Its numbers come from
-two places: live counters updated per stream leg in `src/pebble/app.py`, and the session
-file, which restores them on resume (`src/pebble/session.py`).
+The single-line status bar at the bottom of Pebble gives you a continuous readout of where you are, what the session has cost, how fast the model is generating, and how full the model's context window is.
 
 ```
-usage event per leg → _record_usage appends a usage entry (tokens, tokPerSec, costUsd)
-→ refresh_status re-renders after EVERY leg
-resume → Session.usage_totals() + last_prompt_tokens() restore the footer from the file
+  session name • qwen3 • ↑12,450 ↓1,840 tok • 42.3 tok/s • $0.04 • thinking: high │ ctx [████░░░░░░] 12k/128k │ ~/projects/api
+  └─────────────────────────── left stats cell (1fr) ───────────────────────────┘   └──── context gauge ────┘   └─ cwd (right) ─┘
 ```
 
-## Cells, left to right
+## Reading the status bar cells
 
-`render_stats` (`widgets.py:210`): the session title (the `/name` label else the first
-prompt — arbitrary text, so through `plain()`, `widgets.py:21`) · model · `↑in ↓out tok`
-session totals · the last reply's tok/s · the session's cost in dollars · `thinking:`
-level — then the context gauge (`context_bar`, `widgets.py:183`) and, pinned to the
-right corner, the cwd.
+From left to right, the footer shows:
 
-## Usage record
+1. **Session title:** Your `/name` label if you set one, otherwise the first prompt collapsed onto one line (truncated at 48 characters), or `s-<id>` before the first prompt.
+2. **Active model:** The selected model ID, or `no model` until you pick one with `/models`.
+3. **Session token totals (`↑in ↓out tok`):** Cumulative prompt tokens sent (`↑`) and completion tokens received (`↓`) across the current session since `/new`.
+4. **Generation speed (`tok/s`):** Tokens per second for the most recent reply, timed from the first streamed content byte until that stream leg finishes (or `—` before a reply has completed).
+5. **Session cost (`$X.XX` or `—`):** Total USD spent across the session when your provider publishes per-token pricing in `/models`. Providers that publish no pricing metadata—such as Ollama—display `—` rather than a misleading `$0.00`.
+6. **Thinking level (`thinking: <level>`):** The effective thinking effort for the next request (`none`/`off`, `low`, `medium`, `high`, `on`, or `—` if no model is chosen).
+7. **Context gauge (`ctx [...]`):** A 10-block visual fill bar showing how full the model's context window is.
+8. **Working directory:** The active `Path.cwd()` pinned to the far right corner, updating immediately on `/cd` or cross-folder `/sessions` switches.
 
-Every `usage` entry in the session file carries `promptTokens`, `completionTokens`,
-`tokPerSec` (the last response's generation speed, measured from the first content
-byte), and `costUsd` (`_record_usage`, `src/pebble/app.py:1089`). `usage_totals`
-(`session.py:123`) sums the file — tokens in/out, the last speed, the total spend — so
-the footer restores on resume (`_resume_session`, `app.py:245`); `/new` resets the
-counters (`_reset_session_stats`, `app.py:225`). Live, the footer re-renders after every
-stream leg (`refresh_status` called at `app.py:1008`), not only at the loop's end, so a
-multi-leg tool response updates tokens and gauge in real time.
+## Why the context gauge tracks the *last request*
 
-## Context gauge
+The cumulative `↑in` counter adds up tokens across *every* request leg in a session (useful for billing and total work done). By contrast, the context gauge measures **only the most recent request's `promptTokens`** (`last_prompt_tokens`) against the model's context limit.
 
-`context_bar(used, limit)` (`widgets.py:183`) renders a 10-cell bar of the **last
-request's** `promptTokens` — `last_prompt_tokens` (`session.py:134`), not the running
-sum: the last request is the context. A compaction's `tok` pins the gauge until the next
-request measures the truth (see [compaction.md](compaction.md)). The limit is the
-model's discovered `contextLength` from `~/.pebble/model_prefs.json`; `CONTEXT_LIMIT` =
-500k (`widgets.py:180`) is the peg only when the provider exposes none. Colors: blue
-under half, amber under 80%, red past it — so the bar itself says when to `/new` (and,
-at ≥ 50%, suggests `/compact` once per session, `_suggest_compact` at `app.py:346`).
-Unknown before the first reply renders `—`, never a fake 0. Restored on resume, reset
-on `/new`.
+Why? Every new API request resends the active conversation history, so the last request's prompt size—not the cumulative sum—represents how close you actually are to overflowing the model's context window.
 
-## Cost
+### Thresholds, limits, and compaction
 
-`_record_usage` prices each leg via `_leg_cost` (`app.py:1077`) from the model's cached
-per-token prices (`promptPrice` / `completionPrice`) and records it as `costUsd` on the
-`usage` entry; `usage_totals` sums it back on resume. A provider without prices (Ollama)
-renders `—`, never a misleading `$0.00` (`refresh_status`, `app.py:327`).
+| Gauge state | Condition | Meaning |
+|---|---|---|
+| `ctx [░░░░░░░░░░] —` | No request served yet | Unknown before the first reply (never displays a fake `0`) |
+| **Blue** (`#9ecbff`) | `< 50%` of limit | Plenty of headroom remaining |
+| **Amber** (`#d29a3a`) | `50% – 79%` of limit | Triggers a one-time notification suggesting `/compact` |
+| **Red** (`#f26d6d`) | `≥ 80%` of limit | Near or past the limit; time to `/compact` or `/new` |
 
-## Key references
+Where does the denominator come from?
+- Pebble uses the model's **discovered context limit** cached in `~/.pebble/model_prefs.json` at pick time—either `context_length`/`max_model_len` from `/models` or Ollama's `num_ctx` (falling back to trained maximum) from `/api/show`.
+- If a provider exposes no limit at all, Pebble uses a **`500k` fallback peg**.
+- Right after you run `/compact`, the gauge temporarily reads the new brief's output size (`tok`) rather than the old bloated context size that was fed *into* the summarizer, then updates again on your next real request.
 
-- `StatusBar` / `render_stats` — `src/pebble/widgets.py:201` / `210`; `context_bar` — `widgets.py:183`
-- `CONTEXT_LIMIT` (500k peg) — `widgets.py:180`; `plain()` — `widgets.py:21`
-- `_record_usage` / `_leg_cost` — `src/pebble/app.py:1089` / `1077`; `refresh_status` — `app.py:327`
-- `usage_totals` / `last_prompt_tokens` — `src/pebble/session.py:123` / `134`
+## Live updates, restart persistence, and resets
 
-Pinning tests: `test_footer_context_bar_tracks_the_last_request`,
-`test_context_bar_fills_and_warns_by_load`, `test_model_caps_drive_the_gauge_cost_and_resume`,
-`test_usage_totals_sums_tokens_and_keeps_the_last_speed`,
-`test_last_prompt_tokens_is_the_last_request_not_the_sum`,
-`test_last_prompt_tokens_reads_the_compaction`, `test_footer_updates_between_agent_legs`
-(all in `tests/test_app.py`).
+- **Updates per leg:** During a multi-step tool turn, Pebble records usage and refreshes the footer after **every stream leg**, not only after the entire turn finishes—so you watch tokens, cost, and context load climb in real time while the agent works.
+- **Restores from the session file:** Every `usage` entry in the JSONL file stores `promptTokens`, `completionTokens`, `tokPerSec`, and `costUsd`. Reopening Pebble or switching to an old session via `/sessions` recalculates totals and restores the context gauge directly from disk with no network call.
+- **Resets on `/new`:** Starting a fresh session zeroes the counters, clears speed/cost, resets the gauge to `—`, and re-arms the one-time amber `/compact` suggestion.
+
+## Related pages
+
+- [Compaction](compaction.md) — acting on the amber gauge with `/compact`
+- [Providers & Capabilities](../technical/providers-and-caps.md) — how context limits and per-token prices are discovered and cached
+- [Session Format](../technical/session-format.md) — how `usage` entries store telemetry for resume

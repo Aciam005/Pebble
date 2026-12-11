@@ -1,73 +1,72 @@
-# Mechanics — streaming
+# Mechanics — Streaming
 
-The SSE chat layer is `src/pebble/chat.py` — one function, `stream_chat`, that turns
-`POST {base}/chat/completions` into a blocking generator of events. The app drives it off
-the event-loop thread (`_iter_stream`, `src/pebble/app.py:130`) inside the
-[agent loop](agent-loop.md).
+Pebble talks to every configured provider over the OpenAI-compatible Server-Sent Events (SSE) protocol (`POST {api_url}/chat/completions`). A blocking HTTP generator reads SSE chunks off Textual's main event loop in a worker thread, turning raw JSON deltas into four typed events (`reasoning`, `content`, `tool_call`, `usage`) while keeping the UI responsive.
 
 ```
-stream_chat(conn, model, messages, effort, stop, tools)
-→ ("reasoning" | "content" | "tool_call" | "usage", value) events
-→ _respond appends each verbatim into ThinkingBlock / Markdown / the call list
+  POST {api_url}/chat/completions (stream: true)
+       │
+       ▼  SSE line reader (worker thread, 300s timeout, cooperative stop)
+  ┌────┴────────────────────────────────────────────────────────┐
+  │ "reasoning"  ─▶ append verbatim to live ThinkingBlock       │
+  │ "content"    ─▶ append verbatim to Markdown reply           │
+  │ "usage"      ─▶ update session tokens, tok/s, cost, gauge   │
+  │ "tool_call"  ─▶ accumulate fragments per index; emit on end │
+  └─────────────────────────────────────────────────────────────┘
 ```
 
-## `stream_chat`
+## Request shape and conditional fields
 
-`stream_chat` (`src/pebble/chat.py:32`) is a blocking generator of
-`("reasoning" / "content" / "tool_call" / "usage", value)` events over
-`POST {base}/chat/completions` (`api_url` + `/chat/completions`, trailing slash trimmed).
-The payload always carries `model`, `messages`, `stream: true` and
-`stream_options: {"include_usage": True}`; `reasoning_effort` and `tools` are included
-only when sent (`chat.py:54-56`).
+Each streaming request sends JSON containing `model`, `messages`, `stream: true`, and `stream_options: {"include_usage": true}`:
 
-## The verbatim-delta rule
+- **`Authorization` header:** `Bearer <api_key>` is included *only* when the connection has a non-empty API key (local Ollama servers often require none).
+- **`tools`:** Included only when tools are active, each wrapped as `{"type": "function", "function": ...}`. When `/compact` runs its summarization leg, `tools` is omitted.
+- **`reasoning_effort`:** Included only when a non-empty level applies (and omitted during `/compact`).
 
-Chunks go into `Markdown.append` / `ThinkingBlock.append` exactly as the API sent them,
-never re-split — `Markdown.append` concatenates raw, and reshaping chunks is how words
-once glued together at seams ("reproduceit"). The same rule holds for tool-call argument
-fragments (below).
+### Resolving thinking effort
 
-## Reasoning — both spellings
+Before starting a turn, Pebble checks whether the selected `(connection, model)` has a saved pick in `~/.pebble/model_prefs.json`. If not, it falls back to the connection's default (`"high"`).
 
-Streaming bodies are not part of the spec, so reasoning deltas are read from both known
-spellings: `reasoning` (Ollama, OpenRouter) and `reasoning_content` (DeepSeek-style)
-(`chat.py:80`). Verified live against ollama.com: usage arrives in a final chunk with an
-empty `choices` list, after the `[DONE]`-terminated deltas.
+Providers expose thinking controls in different formats:
+- Models with named levels (such as `"low"`, `"medium"`, `"high"`) pass their names through unchanged.
+- Ollama models that advertise boolean thinking controls display `"on"` / `"off"` in the UI and translate to `"high"` / `"none"` in the `reasoning_effort` field on the wire.
 
-## Tool calls — fragments per index, emitted complete after the stream
+## Why deltas are always appended verbatim
 
-`delta.tool_calls` fragments accumulate in a dict keyed by the call's `index`
-(`chat.py:86`): `id` and `name` are set when present, `arguments` concatenated raw
-(verbatim, same rule as content). After the stream ends, the complete calls are emitted
-one by one, ordered by index (`chat.py:96`) — the app records and executes them only
-once the leg finishes ([agent-loop.md](agent-loop.md)).
+As SSE chunks arrive, Pebble appends every `reasoning` and `content` chunk **raw and unmodified** directly into `ThinkingBlock` and Textual's `Markdown` widget.
 
-## Line handling and the stop event
+Textual's `Markdown.append()` concatenates incoming strings without inserting whitespace between chunks. If a stream sends `"reproduce"` followed by `" it"`, trimming or re-splitting chunks at boundaries would collapse that leading space and glue the words together into `"reproduceit"`. Keeping every delta verbatim—even when a chunk is a single space or newline—preserves exact formatting and valid JSON tool arguments.
 
-Only `data:` lines are parsed — SSE comments / keepalives are skipped (`chat.py:71`);
-`data: [DONE]` breaks the loop (`chat.py:74`); a chunk with `usage` yields
-`("usage", chunk["usage"])` (`chat.py:77`). The stop event is checked between bytes
-(`chat.py:68`): set it and the reader returns at its next byte. A silent stream must
-error, not hang — `STREAM_TIMEOUT` (300 s between bytes, `chat.py:19`) closes the socket.
-After an abort the reader thread lingers until the next byte or that timeout; nothing
-mid-read can be interrupted.
+## Handling provider variations
 
-## Request shape
+OpenAI-compatible backends vary slightly in how they stream extra fields, so the parser normalizes two common differences:
 
-- `Authorization: Bearer <api_key>` is sent only when a key exists (`chat.py:57-59`).
-- `tools` is wrapped as `[{"type": "function", "function": tool}]` and sent only when
-  given (`tool_choice` then defaults to `"auto"`); `reasoning_effort` only when non-empty.
-- `reasoning_effort` is resolved by `reasoning_effort` (`chat.py:22`): the model's
-  remembered pick from `~/.pebble/model_prefs.json`, else the connection's
-  `reasoning_effort` default. Ollama booleans map through aliases: any effort → `true`,
-  `"none"` → `false`; model-defined names are applied exactly (`chat.py:29`).
+1. **Both reasoning field names:** Streaming deltas read `delta.reasoning` (used by Ollama and OpenRouter) *or* `delta.reasoning_content` (used by DeepSeek-style endpoints).
+2. **Trailing usage chunks:** Providers often deliver token usage in a final `data:` chunk with an empty `choices` list right before `data: [DONE]`. Pebble extracts `chunk["usage"]` regardless of whether `choices` has entries, while ignoring blank keepalive lines and SSE comments.
 
-## Key references
+## Reassembling streamed tool calls
 
-- `stream_chat` — `src/pebble/chat.py:32`; `reasoning_effort` — `chat.py:22`; `STREAM_TIMEOUT` — `chat.py:19`
-- `_iter_stream` (blocking generator → async) — `src/pebble/app.py:130`
+When a model calls tools—sometimes multiple tools in parallel—each SSE chunk carries only a small fragment of the tool's ID, name, or JSON arguments tagged by `index`.
 
-Pinning tests (the SSE layer is unit-tested against a faked `urlopen`, not a monkeypatched
-`stream_chat`): `test_stream_chat_parses_the_sse_stream`,
-`test_stream_chat_accumulates_tool_call_fragments_per_index`, `test_stream_chat_stops_at_the_event`,
-`test_reasoning_effort_maps_the_remembered_pick` (all in `tests/test_app.py`).
+Pebble maintains a dictionary keyed by `index`, overwrites `id` and `name` when present, and **concatenates `arguments` verbatim** in arrival order. Only after the SSE stream finishes (`data: [DONE]` or EOF) does Pebble emit complete `tool_call` events sorted by `index`, ensuring the agent loop never tries to parse or run half-streamed JSON.
+
+## Timeouts and cooperative cancellation
+
+The SSE reader sets a **300-second socket timeout** between incoming bytes so a silent, wedged server raises a visible transport error instead of hanging forever.
+
+Between every incoming line, the reader checks the active turn's `stop` event:
+- Pressing `Escape` (or submitting a new prompt mid-stream) sets `stop` and cancels the Textual worker.
+- The background reader thread returns immediately at its next incoming byte—though if a network socket is completely silent, a cancelled reader thread can linger in the background up to the 300-second socket timeout until the OS closes it.
+
+## Transcript auto-follow and Jump to Bottom
+
+While chunks stream in, you usually want the transcript pinned to the latest line—unless you scroll upward to read earlier output:
+
+- **Auto-follow by default:** Whenever Pebble mounts a card or appends a streaming delta, it scrolls to the bottom **only if following is currently enabled**.
+- **Scrolling away opts out:** Any upward scroll—mouse wheel, scrollbar drag, keyboard scroll, or programmatic scroll—recomputes whether the viewport is at the very bottom. As soon as you leave the bottom, auto-follow turns off and a **Jump to Bottom** button appears docked in the bottom-right corner of the transcript.
+- **Resuming follow:** Clicking **Jump to Bottom**, scrolling all the way back to the end, or starting `/new` turns auto-follow back on and hides the button.
+
+## Related pages
+
+- [Agent Loop](agent-loop.md) — how streamed events drive multi-leg tool execution
+- [Providers & Capabilities](../technical/providers-and-caps.md) — how models, context limits, and thinking levels are discovered
+- [Engineering Pitfalls](../pitfalls.md) — why `ThinkingBlock` holds direct child references and never reshapes deltas

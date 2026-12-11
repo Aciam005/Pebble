@@ -1,101 +1,108 @@
-# Technical — session file format
+# Technical — Session Format
 
-One append-only JSONL file per session. Writer/reader: `src/pebble/session.py`;
-high-level behavior in [../mechanics/sessions.md](../mechanics/sessions.md) and
-[../mechanics/compaction.md](../mechanics/compaction.md).
+Each conversation lives in one append-only JSON Lines (`.jsonl`) file managed by `src/pebble/session.py`. The file records a complete tree of events on disk, while `Session.build_context()` (via `session_context()`) turns the active root-to-leaf path into an OpenAI-compatible `messages` list.
 
-## Location and naming
+## Storage path and filenames
 
-`~/.pebble/sessions/--<mangled cwd>--/<YYYYMMDD-HHMMSS>_<uuid8>.jsonl` — one folder per
-working directory, mangled by replacing every run of non-alphanumerics with `--`
-(`sessions_dir`, `src/pebble/session.py:27`); the file name sorts by creation time
-(`Session.create`, `session.py:81`). `/cd` moves the file between folders
-(`Session.move`, `session.py:107`); launch picks the newest file for the cwd
-(`load_latest`, `session.py:149`). Deleting a session = deleting its file.
+Sessions are grouped by working directory inside `~/.pebble/sessions/`:
 
-## Line mechanics
+```text
+~/.pebble/sessions/--<mangled-cwd>--/<YYYYMMDD-HHMMSS>_<uuid8>.jsonl
+```
 
-One JSON object per line, appended only, never rewritten (`Session.append`,
-`session.py:88`). Every entry carries:
+- **Path mangling (`sessions_dir`):** Non-alphanumeric runs in `str(cwd)` are replaced with `--` and wrapped in `--...--` (for example, `/home/alice/my-repo` becomes `--home--alice--my--repo--`). Because mangling is intentionally lossy, Pebble treats the `cwd` stored *inside* the JSONL entries as the authoritative directory name rather than reversing the folder name.
+- **Time-ordered filenames (`Session.create`):** Prefixing filenames with `YYYYMMDD-HHMMSS` lets `load_latest()` pick the most recent session for a directory simply by sorting filenames.
+- **Moving vs. switching:** `Session.move()` relocates the `.jsonl` file into the destination folder on `/cd`, whereas `/sessions` loads a file in place and changes `Path.cwd()` to match that session's recorded `cwd`.
+
+## Common entry envelope
+
+Every line appended via `Session.append()` is one self-contained JSON object with four base fields:
 
 ```json
-{"type": "…", "id": "<uuid hex[:12]>", "parentId": "<leaf id or null>", "ts": "<UTC ISO>", …}
+{"type": "...", "id": "a1b2c3d4e5f6", "parentId": "0f1e2d3c4b5a", "ts": "2026-12-11T09:15:02.123456+00:00"}
 ```
 
-The `id`/`parentId` chain makes the file a tree; the current leaf is the conversation
-(`path_entries`, `session.py:174`). A torn line from a crash mid-write is skipped on
-load; the rest survives (`Session.__init__`, `session.py:33`).
+- `id`: 12 lowercase hex characters (`uuid4().hex[:12]`).
+- `parentId`: `null` on the opening `"session"` line, or the previous leaf entry's `id`.
+- `ts`: UTC ISO-8601 timestamp.
 
-## Entry types, with example lines
+When `Session` loads a file, blank lines and any malformed/truncated final JSON line (such as from an abrupt process crash) are skipped so earlier entries remain intact.
 
-Context-reaching types:
+## Entry types reference
+
+### Context-reaching entries
+
+These entries participate when assembling the OpenAI `messages` payload (plus `"usage"`, which stores telemetry):
 
 ```jsonl
-{"type": "session", "id": "…", "parentId": null, "ts": "…", "cwd": "/e/Facultate/Repo/Pebble"}
-{"type": "user", "id": "…", "parentId": "…", "ts": "…", "content": "fix the login bug"}
-{"type": "assistant", "id": "…", "parentId": "…", "ts": "…", "content": "I'll read the auth module."}
-{"type": "tool_call", "id": "…", "parentId": "…", "ts": "…", "callId": "call_…", "name": "read", "arguments": "{\"path\": \"src/pebble/app.py\"}"}
-{"type": "tool_result", "id": "…", "parentId": "…", "ts": "…", "callId": "call_…", "content": "1: …", "secs": 0.1}
-{"type": "skill", "id": "…", "parentId": "…", "ts": "…", "name": "pancakes", "content": "---\nname: …"}
-{"type": "compaction", "id": "…", "parentId": "…", "ts": "…", "summary": "…", "keptFrom": "<entry id>", "turns": 4, "tok": 812, "inTok": 28140, "secs": 6.2}
-{"type": "usage", "id": "…", "parentId": "…", "ts": "…", "promptTokens": 1204, "completionTokens": 356, "tokPerSec": 41.2, "costUsd": 0.00031}
+{"type": "session", "id": "001", "parentId": null, "ts": "...", "cwd": "/home/alice/api"}
+{"type": "user", "id": "002", "parentId": "001", "ts": "...", "content": "Check why tests fail"}
+{"type": "skill", "id": "003", "parentId": "002", "ts": "...", "name": "pytest-debug", "content": "---\nname: ..."}
+{"type": "assistant", "id": "004", "parentId": "003", "ts": "...", "content": "Let me run the suite."}
+{"type": "tool_call", "id": "005", "parentId": "004", "ts": "...", "callId": "call_1", "name": "bash", "arguments": "{\"command\": \"pytest\"}"}
+{"type": "tool_result", "id": "006", "parentId": "005", "ts": "...", "callId": "call_1", "content": "1 failed\nexit code 1", "secs": 1.4}
+{"type": "usage", "id": "007", "parentId": "006", "ts": "...", "promptTokens": 1204, "completionTokens": 92, "tokPerSec": 41.2, "costUsd": 0.00031}
+{"type": "compaction", "id": "008", "parentId": "007", "ts": "...", "summary": "Task: fix test...", "keptFrom": "009", "turns": 4, "tok": 812, "inTok": 28140, "secs": 6.2}
 ```
 
-- `tool_call` / `tool_result` join by `callId`; every `tool_call` is always followed by
-  its `tool_result`, even on validation/execution failure. Results record `secs`
-  (going forward); pre-`secs` files replay with a `0.0s` placeholder, and a dangling
-  `tool_call` (aborted) mounts no card on replay.
-- `skill` entries map to user-role messages.
-- `compaction`: `summary` / `keptFrom` / `turns` / `tok` (the brief's size — the gauge
-  until the next request) / `inTok` (the summarize leg's prompt tokens) / `secs`.
-- `usage`: prompt/completion tokens, `tokPerSec`, `costUsd` (`null` when unpriced).
+Notes on backward compatibility and edge cases:
+- **`tool_call` / `tool_result`:** Joined by `callId`. Tool calls are always paired with results during execution. Older session files created before duration tracking lack `"secs"` and replay with a `0.0s` fallback; an aborted `tool_call` with no matching `tool_result` renders no card on replay.
+- **`skill`:** Mapped to a `user`-role message so servers never reject an unprompted `tool` message.
+- **`compaction`:** `summary` is the brief text, `keptFrom` is the entry ID where verbatim history resumes, `turns` counts summarized `user` entries, `tok` records the brief's output tokens (used as the gauge until the next chat request), and `inTok` records the input tokens fed to the summarizer.
+- **`usage`:** Stores `costUsd: null` when the model has no pricing metadata.
 
-Record-only types — in the file, never in the context:
+### Record-only entries
+
+These entries drive startup restoration, `/sessions` grouping, and the footer, and never become messages in the model's context:
 
 ```jsonl
-{"type": "model", "…": "…", "model": "qwen3", "connection": "https://ollama.com/v1"}
-{"type": "thinking", "…": "…", "level": "high"}
-{"type": "cd", "…": "…", "cwd": "/e/Facultate/Repo/Other"}
-{"type": "label", "…": "…", "label": "login fix"}
+{"type": "model", "id": "010", "parentId": "009", "ts": "...", "model": "qwen3", "connection": "https://ollama.com/v1"}
+{"type": "thinking", "id": "011", "parentId": "010", "ts": "...", "level": "high"}
+{"type": "cd", "id": "012", "parentId": "011", "ts": "...", "cwd": "/home/alice/other-repo"}
+{"type": "label", "id": "013", "parentId": "012", "ts": "...", "label": "login bugfix"}
 ```
 
-## Context assembly
+## Worked example: JSONL to OpenAI `messages`
 
-`session_context(entries, leaf)` (`session.py:186`) walks leaf → root via
-`path_entries` (`session.py:174`), reverses, and maps to OpenAI messages:
-`user` → user message; `skill` → user-role message (`[skill: name]\n…`); `assistant` →
-assistant message; `tool_call` entries group into the assistant message that made them
-(`tool_calls: [{id, type: "function", function: {name, arguments}}]`); `tool_result` →
-`role: "tool"` reply with `tool_call_id`. The nearest `compaction` entry is the walk's
-new root: its summary becomes one user message
-(`[session compacted — brief of the conversation so far]\n…`), the `keptFrom` tail rides
-verbatim on top, and a corrupt boundary degrades to keeping only post-compaction turns.
-Record-only types stay in the file.
+Consider a session where the user ran `/compact` and kept turns starting at entry `004`:
 
-## Derived reads
+```jsonl
+{"type": "session", "id": "001", "parentId": null, "ts": "...", "cwd": "/repo"}
+{"type": "user", "id": "002", "parentId": "001", "ts": "...", "content": "Read README"}
+{"type": "assistant", "id": "003", "parentId": "002", "ts": "...", "content": "Done."}
+{"type": "user", "id": "004", "parentId": "003", "ts": "...", "content": "Now fix app.py"}
+{"type": "assistant", "id": "005", "parentId": "004", "ts": "...", "content": ""}
+{"type": "tool_call", "id": "006", "parentId": "005", "ts": "...", "callId": "call_a", "name": "read", "arguments": "{\"path\":\"app.py\"}"}
+{"type": "tool_result", "id": "007", "parentId": "006", "ts": "...", "callId": "call_a", "content": "1: print('hi')", "secs": 0.1}
+{"type": "compaction", "id": "008", "parentId": "007", "ts": "...", "summary": "User read README.", "keptFrom": "004", "turns": 1, "tok": 120, "inTok": 900, "secs": 1.2}
+{"type": "label", "id": "009", "parentId": "008", "ts": "...", "label": "fix app"}
+```
 
-- `Session.usage_totals()` (`session.py:123`) — footer restore: token sums, last
-  `tokPerSec`, summed `costUsd`.
-- `Session.last_prompt_tokens()` (`session.py:134`) — the context gauge: last `usage`
-  entry's `promptTokens`, else the nearest `compaction`'s `tok` (walked reversed).
-- `Session.cwd` (`session.py:54`) / `Session.title` (`session.py:64`) — the sessions
-  menu: recorded cwd (newest `cd` → the `session` origin), title (newest `label` else
-  first prompt, one line, 48-char truncation).
-- `all_sessions(user_dir)` (`session.py:158`) — every file grouped by its recorded cwd,
-  sessions newest first, folders by their newest session.
+`session_context()` walks from leaf (`009`) back to root (`001`), stops at the nearest `compaction` (`008`), seeds the brief, slices from `keptFrom` (`004`) onward, groups `tool_call` (`006`) into the `assistant` message (`005`), skips `label` (`009`), and produces:
 
-## Key references
+```json
+[
+  {"role": "user", "content": "[session compacted — brief of the conversation so far]\nUser read README."},
+  {"role": "user", "content": "Now fix app.py"},
+  {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {"id": "call_a", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"app.py\"}"}}
+    ]
+  },
+  {"role": "tool", "tool_call_id": "call_a", "content": "1: print('hi')"}
+]
+```
 
-`Session` — `src/pebble/session.py:32` · `append` — `:88` · `build_context` — `:103` ·
-`move` — `:107` · `usage_totals` — `:123` · `last_prompt_tokens` — `:134` ·
-`load_latest` — `:149` · `all_sessions` — `:158` · `path_entries` — `:174` ·
-`session_context` — `:186`
+If `keptFrom` is missing or points to a nonexistent ID, `session_context()` safely degrades to including only entries created *after* the `compaction` entry.
 
-Pinning tests: `test_session_context_walks_the_leaf_to_root_path`,
-`test_tool_entries_group_into_openai_messages`, `test_session_context_stops_at_the_compaction`,
-`test_usage_totals_sums_tokens_and_keeps_the_last_speed`,
-`test_last_prompt_tokens_is_the_last_request_not_the_sum`,
-`test_session_cwd_and_title_read_the_record`, `test_label_titles_the_session`,
-`test_all_sessions_groups_by_record_and_orders_newest_first`,
-`test_resume_replays_the_tool_history`, `test_resume_replays_old_files_and_skips_dangling_calls`
-(all in `tests/test_app.py`).
+## Derived session reads
+
+`Session` exposes lightweight derived properties and helpers used by the UI:
+
+- **`Session.cwd`:** Walks entries in reverse and returns the newest `"cd"` or `"session"` entry's `cwd`.
+- **`Session.title`:** Uses the newest `"label"` entry if present, otherwise the first `"user"` prompt collapsed onto one line, truncated at 48 characters + `…` (falling back to `s-<tag>`).
+- **`Session.usage_totals()`:** Sums `promptTokens`, `completionTokens`, and `costUsd` across `"usage"` entries, returning the most recent non-empty `tokPerSec`.
+- **`Session.last_prompt_tokens()`:** Walks entries in reverse, returning the first `"usage"` entry's `promptTokens` or the nearest `"compaction"` entry's `tok`.
+- **`all_sessions(user_dir)`:** Scans `~/.pebble/sessions/*/*.jsonl`, skips files lacking a recorded `cwd`, groups by `session.cwd`, sorts sessions newest-first by filename, and sorts folder groups by their newest session.

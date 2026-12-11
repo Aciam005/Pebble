@@ -1,81 +1,72 @@
-# Mechanics — compaction
+# Mechanics — Compaction
 
-`/compact` asks the model to summarize the session so far into a state-of-the-work brief
-and continues the same session on top of it: one `compaction` entry becomes the
-context's new root, the transcript gains a `⧗ compacted N turns` card, and the footer
-gauge drops to the brief's size. The flow lives in `src/pebble/app.py`; the entry schema
-is [../technical/session-format.md](../technical/session-format.md).
+Long coding conversations eventually fill up a model's context window with old file reads, intermediate bash output, and solved sub-problems. `/compact` lets you compress older turns into a dense **state-of-the-work brief** and keep working inside the same session file—dropping the context gauge back down while keeping your most recent exchange intact.
+
+## When to compact
+
+Pebble watches the footer's context gauge against the active model's context limit:
+
+- Below **50%**, the gauge stays blue.
+- At **50% or higher**, the gauge turns amber and Pebble displays a one-time suggestion per session: *"context past half — /compact summarizes the session so far"*.
+- At **80% or higher**, the gauge turns red.
+
+Compaction is **always manual**. Pebble never summarizes a conversation automatically mid-task, because an unexpected compaction can discard exact symbols, line numbers, or subtle constraints right while the agent relies on them.
+
+## Choosing a safe cut boundary
+
+Before calling the model, Pebble locates a protocol-safe split point along the active root-to-leaf path:
 
 ```
-amber gauge (≥ 50%) → suggests /compact once per session
-/compact → _compact_boundary picks a protocol-safe cut → _compact_flow: one summarize
-leg (COMPACT_PROMPT, no tools, no thinking) → all-or-nothing append of the compaction
-entry → session_context stops at it → CompactionCard in the transcript → gauge drops
+  [ earlier turns: user / assistant / tool_call / tool_result ... ]   ◀── summarized into brief
+  ─────────────────────────────────────────────────────────────────   ◀── boundary (keptFrom)
+  [ latest user prompt (+ its reply / tool loop) ]                    ◀── kept verbatim!
 ```
 
-## When
+1. **Standard case:** Pebble picks the **last `user` entry** (provided there is at least one earlier `user` or `assistant` entry before it). Everything *before* that prompt is summarized, while the current exchange remains verbatim.
+2. **One-prompt marathon fallback:** If a session contains only a single user prompt followed by a huge multi-step tool loop, there is no earlier turn before that `user` entry. In that case, Pebble falls back to the **last `assistant` entry** as the boundary—summarizing the long tool loop while preserving the final reply.
+3. **Nothing to compact:** If there is no user or assistant history before either boundary (such as a brand-new session), `/compact` notifies `"nothing to compact yet"` and exits without making an API call.
 
-The footer's context gauge turns amber at ≥ 50% of the model's discovered limit, and
-`_suggest_compact` (`src/pebble/app.py:346`) toasts the `/compact` suggestion once per
-session. Auto-compaction is deliberately off — a surprise summarize mid-task would erode
-trust; the bar stays the standing signal and the command is the act.
+Choosing either a `user` or `assistant` entry guarantees Pebble **never splits between a `tool_call` and its `tool_result`**, which OpenAI-compatible APIs reject as an invalid message sequence.
 
-## The boundary
+## How `/compact` runs
 
-`_compact_boundary` (`app.py:1114`) picks the index of the first *kept* entry in the
-root-to-leaf path: the last `user` entry (the current exchange stays verbatim), else the
-last `assistant` one — the marathon fallback, so a one-prompt session summarizes its
-tool loop while keeping the final reply. Both are protocol-safe slice starts; never a
-cut mid `tool_call`/`tool_result` pair, which servers reject. `None` means there is
-nothing above the boundary worth summarizing (`/compact` then just says so).
+Like `/sessions`, `/compact` is refused if a response is currently streaming (and requires a selected model). Once started, it runs on the same exclusive worker scaffold as chat turns—so `Escape` aborts it cleanly and the working bar shows `compact · <model>`.
 
-## The flow
+1. **Summarization request:** Pebble sends a single `stream_chat` request containing:
+   - A dedicated system prompt (`COMPACT_PROMPT`) instructing the model to produce a terse, factual brief covering task status, key decisions, files touched and what changed, open threads, and user constraints—preserving file paths verbatim.
+   - The OpenAI context of everything *before* the boundary.
+   - A final user prompt: `"Write the brief now."`
+   - **No tools and no thinking effort** are sent on this call.
+2. **All-or-nothing commit:** Pebble accumulates the streamed brief in memory. If you press `Escape`, if the network request fails, or if the model returns whitespace, **nothing is written to the session file**. Your pre-compaction history stays completely untouched.
+3. **Recording the brief:** Only when a non-empty brief finishes streaming does Pebble record the summarize call's `usage` entry and append one `compaction` entry containing the `summary`, `keptFrom` entry ID, count of summarized user turns, summary token count (`tok`), summarized input token count (`inTok`), and elapsed seconds.
 
-`_start_compact` (`app.py:682`) refuses while a response streams (`_reject_if_streaming`)
-and rides the shared `_start_worker` scaffold (`app.py:873`), so Escape aborts it like
-any response. `_compact_flow` (`app.py:1128`):
+## How context continues after compaction
 
-1. Builds the summarize request: `COMPACT_PROMPT` (`app.py:107`) as system, the context of
-   everything *below* the boundary, and a `Write the brief now.` user message. No tools,
-   no thinking effort.
-2. Streams it, accumulating the brief.
-3. All-or-nothing: an abort, an error, or an empty summary leaves the file exactly as it
-   was — the pre-compaction path survives in the file for a future rewind. Only a
-   complete, non-empty brief appends: the leg's `usage`, then one `compaction` entry
-   (`summary` / `keptFrom` / `turns` / `tok` / `inTok` / `secs`, `app.py:1160`).
+After compaction, Pebble does **not** rewrite or delete old lines from the JSONL file. Instead, when assembling context for future turns:
 
-## The new context
+- Pebble walks the branch from leaf to root and stops as soon as it reaches the nearest `compaction` entry.
+- The brief becomes a single opening `user` message:
+  ```text
+  [session compacted — brief of the conversation so far]
+  <the generated brief>
+  ```
+- Everything from `keptFrom` through the current leaf rides verbatim after that opening brief.
+- If a `compaction` entry ever references a missing or corrupted `keptFrom` ID, the context builder safely degrades to keeping only turns recorded *after* the compaction entry itself.
 
-`session_context` (`src/pebble/session.py:186`) walks leaf → root and stops at the
-nearest `compaction` entry: the summary maps to one user message
-(`[session compacted — brief of the conversation so far]\n…`), the `keptFrom` tail rides
-verbatim on top, and everything above the boundary stays in the file, not the context. A
-corrupt boundary degrades to keeping only post-compaction turns. `last_prompt_tokens`
-(`session.py:134`) walks reversed, so the entry's `tok` is the gauge until the next
-request measures the truth — the summarize leg's own prompt tokens are the OLD context
-and must never pin the bar red (the gauge is set to `comp["tok"]` at `app.py:1170`).
+Because the summarize request itself processed the *old* bloated context, its `usage.prompt_tokens` reflects the pre-compaction size (`inTok`). To avoid falsely pinning the footer bar red right after compacting, Pebble sets the footer's context gauge to the brief's output size (`tok`) until your next real chat request reports an updated prompt token count.
 
-## The UI
+## Visual presentation and persistence
 
-`_compact_card` (`app.py:1177`) builds a `CompactionCard`
-(`src/pebble/widgets.py:166` — a `VerticalGroup` with `height: auto`, not `Vertical`'s
-`1fr`, which collapses to one row in a full `#transcript` and clips the brief): a harness
-header `⧗ compacted N turns — X tok in → Y tok out` built from the entry's `inTok`/`tok`,
-never the model's words, above the brief rendered as a `Markdown` body like any normal
-reply. Nothing to reveal, no Ctrl+O. Replay re-renders it, and the card + gauge + brief
-all restore across a restart.
+In the transcript, compaction mounts a `CompactionCard` composed of two parts:
 
-## Key references
+- A dimmed harness header generated by Pebble from real telemetry (never from the model's prose):
+  `⧗ compacted 4 turns — 28,140 tok in → 812 tok out`
+- The brief itself rendered directly as normal Markdown (no collapsing or `Ctrl+O` toggle required).
 
-- `_start_compact` — `src/pebble/app.py:682`; `_compact_boundary` — `app.py:1114`
-- `_compact_flow` — `app.py:1128`; `_compact_card` — `app.py:1177`; `COMPACT_PROMPT` — `app.py:107`
-- `_suggest_compact` (once-per-session amber toast) — `app.py:346`
-- `CompactionCard` — `src/pebble/widgets.py:166`; compaction walk — `src/pebble/session.py:186`
+When you restart Pebble or switch back to the session via `/sessions`, the compaction card, the updated context gauge, and the compacted context path all restore straight from the JSONL file.
 
-Pinning tests: `test_compact_summarizes_and_continues`,
-`test_compact_card_renders_brief_in_full_transcript`, `test_session_context_stops_at_the_compaction`,
-`test_compact_marathon_keeps_the_final_reply`, `test_compact_refused_while_a_response_streams`,
-`test_compact_aborts_without_touching_the_session`,
-`test_compact_error_and_empty_summary_leave_session_untouched`,
-`test_amber_gauge_suggests_compact_once`, `test_compact_survives_a_restart`
-(all in `tests/test_app.py`).
+## Related pages
+
+- [Sessions](sessions.md) — how root-to-leaf tree walking and replay work
+- [Footer Telemetry](footer-telemetry.md) — how the context gauge thresholds trigger compaction hints
+- [Session Format](../technical/session-format.md) — exact JSON schema of `compaction` entries and a worked context walk

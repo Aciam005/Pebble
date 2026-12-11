@@ -1,82 +1,84 @@
-# Decisions — the why behind deliberate choices and known limits
+# Design Decisions
 
-The "shortcut:" notes in `AGENTS.md`, promoted to a page: what was chosen, why, and
-what it costs. These are trade-offs, not bugs — changing one should be a conscious
-decision, and `AGENTS.md` remains the authoritative text.
+Pebble is intentionally minimal and predictable. Many behaviors that might look like missing automation or small quirks are deliberate trade-offs made to keep sessions trustworthy, fast, and easy to reason about.
 
-## Append-only session file
+## Append-only JSONL session trees
 
-One JSON line per entry, never rewritten (`Session.append`, `src/pebble/session.py:88`).
-The `id`/`parentId` tree format already supports a future rewind/branching UI, but none
-exists yet — no rewind/branching UI today. Deleting a session = deleting its file. A
-torn line from a crash mid-write is skipped on load; the rest survives. Cost:
-`usage_totals`/`title` scan the whole file (fine while there's no branching UI).
+**What Pebble does:** Every conversation is stored as one JSONL file where each event (user message, assistant reply, tool call, tool result, compaction, usage, or metadata) is appended as a single line linked to its parent entry by `id` and `parentId`.
 
-## Global home, local work
+**Why:** Appending line by line means an unexpected crash or mid-stream abort never corrupts earlier turns—a half-written final line is simply skipped when reading the file back. Recording `id`/`parentId` links gives every session a tree structure capable of supporting future rewind or branching features without changing the storage format. Deleting a session is just deleting its file.
 
-All state lives under one global `~/.pebble`; all work happens in the launch cwd.
-`user_dir` defaults to `~/.pebble` and is a constructor argument so tests pass a tmp
-folder (`PebbleApp.__init__`, `src/pebble/app.py:154`; `test_user_dir_defaults_to_the_global_home`).
-The split is what makes one `pb` install serve every folder: launched anywhere, Pebble
-resumes that folder's newest session, and `/sessions` still lists every folder's
-history.
+**Trade-offs:** Derived summaries such as total tokens, cost, and the session title currently scan the whole file instead of walking only the active branch. That keeps the code simple today, though it will need to become branch-aware if Pebble adds a UI for rewinding and branching conversations.
 
-## Compaction is manual, never auto
+## Global home, folder-scoped work
 
-The amber gauge (≥ 50% of the model's limit) suggests `/compact` once per session
-(`_suggest_compact`, `src/pebble/app.py:346`); auto-compaction stays off because a
-surprise summarize mid-task erodes trust. All-or-nothing append keeps the
-pre-compaction path intact for a future rewind. See [mechanics/compaction.md](mechanics/compaction.md).
+**What Pebble does:** All configuration, saved connections, skills, per-model preferences, and session files live inside `~/.pebble/` (configurable via `PebbleApp(user_dir=...)` for isolated tests), while tools, `AGENTS.md`, and session lookups operate against the working directory where you launch Pebble.
 
-## Skills load at startup only
+**Why:** A single `uv tool install --editable .` puts `pb` on your `PATH` and lets one installation serve every repository on your machine. Credentials and skills follow you everywhere, while launching `pb` inside a project automatically resumes that project's most recent conversation and `/sessions` lets you jump across projects.
 
-No hot reload — add a skill mid-session and restart to pick it up
-(`load_skills` in `on_mount`, `app.py:190`). Cost: a restart. Benefit: the skill list is
-stable for the whole session, and a broken folder never blocks a boot.
+**Trade-offs:** Because global state lives outside the repo, running `pb` directly from your home directory (`$HOME`) would collide with `~/.pebble` during `@` workspace file indexing unless handled explicitly—so the file walker excludes the Pebble home directory by name.
 
-## No tool-loop iteration cap
+## Manual compaction, never automatic
 
-A runaway model loops until Escape; there is no counter on tool-loop iterations.
-If it ever burns tokens in practice, add one.
+**What Pebble does:** When the footer's context gauge reaches 50% of the model's limit (turning amber), Pebble displays a one-time notification suggesting `/compact`. It never compacts automatically behind your back.
 
-## `bash` edges
+**Why:** Automatic mid-task summarization can silently erase exact variable names, error traces, or subtle instructions right when the agent needs them, which erodes trust. Keeping `/compact` explicit ensures you decide when to trade verbatim history for a brief. Writing the `compaction` entry only after a non-empty summary finishes keeps the process all-or-nothing, and leaves the pre-compaction history intact in the JSONL file for future rewind support.
 
-- The output cap counts **chars, not UTF-8 bytes** (`BASH_INLINE_BYTES`,
-  `src/pebble/tools.py:309`).
-- Spool files (the full output past the cap) are **never deleted by Pebble** — OS temp
-  cleaning owns them (`_cap`, `tools.py:312`).
-- POSIX children that `setsid` themselves escape the `killpg` — the shell itself
-  always dies (`_kill_tree`, `tools.py:336`).
-- The default command timeout is 120 s even though the schema promises none — a hung
-  command would hang the agent loop (`_bash`, `tools.py:351`).
+**Trade-offs:** You must pay attention to the gauge or run `/compact` yourself (or start `/new`) before a long session overflows the model's context window.
 
-## Select-to-copy is OSC 52
+## Startup-only skill loading
 
-Releasing a mouse drag-selection copies via OSC 52 and toasts; plain conhost ignores
-the escape sequence (the internal clipboard is still set), and the editor keeps its
-own native `TextArea` selection, which does not fire `TextSelected`
-(`on_text_selected`, `src/pebble/app.py:1193`).
+**What Pebble does:** Pebble scans `~/.pebble/skills/*/SKILL.md` once when the application mounts.
 
-## Cost cell shows `—` when unpriced
+**Why:** Keeping the skill catalog static for the lifetime of a run ensures the system prompt's skill index and the `/` command palette stay consistent throughout the session, and prevents broken skill files from interrupting an active chat.
 
-A provider that exposes no per-token prices (Ollama) renders `—`, never a misleading
-`$0.00` (`refresh_status`, `src/pebble/app.py:327`).
+**Trade-offs:** If you create or edit a skill folder mid-session, you need to restart Pebble for the `/` palette and system prompt index to pick it up.
 
-## The context gauge pegs at 500k only when the provider exposes nothing
+## No iteration cap on the tool loop
 
-`CONTEXT_LIMIT = 500_000` (`src/pebble/widgets.py:180`) is the fallback; the model's
-discovered limit wins. Unknown before the first reply renders `—`, never a fake 0.
+**What Pebble does:** As long as the model keeps emitting tool calls, Pebble keeps executing them and feeding results back into the next request leg.
 
-## Smaller known limits
+**Why:** Complex coding tasks routinely require 10–30 sequential reads, edits, and test runs. Any arbitrary limit would interrupt legitimate work, while `Escape` is always one keypress away to stop a runaway loop cleanly.
 
-- The skills frontmatter parser is not full YAML — folded scalars in wild skills would
-  need PyYAML (`_frontmatter`, `src/pebble/skills.py:46`).
-- An unset Ollama `num_ctx` leaves the runtime default (~4096) undiscoverable via the
-  API, so the trained max stands in (`_show_context_length`,
-  `src/pebble/connections.py:139`).
-- The `@` palette's file index is a per-activation snapshot (5000-path cap); a file
-  created mid-typing needs one reopen (`app.py:488`, `app.py:93`).
-- Prompt history is bash-style, not zsh per-position drafts: editing a recalled prompt
-  then walking on discards the edit (`history_move`, `app.py:561`).
-- A corrupt `spinner_texts.json` is left alone; the defaults serve
-  (`load_spinner_texts`, `src/pebble/connections.py:81`).
+**Trade-offs:** If a model gets stuck repeating the same failing action, the loop will continue until you press `Escape`.
+
+## Pragmatic `bash` safety valves
+
+**What Pebble does:** The `bash` tool defaults to a 120-second timeout, kills the entire subprocess tree on `Escape`, and caps inline results to the last 200 lines and 32,768 characters (spooling full output to an OS temp file).
+
+**Why:**
+- **Default timeout:** Even though the tool schema advertises `timeout` as optional with no default, a forgotten interactive command or hanging server would otherwise freeze the agent loop indefinitely.
+- **Tail cap & spool:** Verbose test suites or builds can emit tens of thousands of lines. Keeping the last 200 lines inline preserves the failure summary while protecting the context window, and spooling the full output to a temporary log lets the model `read` earlier lines with `offset` and `limit` if needed.
+- **Process-tree kill:** Simply terminating the outer shell leaves child processes (like test runners) alive and holding pipes open.
+
+**Trade-offs:**
+- The 32,768-character cap measures string characters rather than UTF-8 byte length.
+- Pebble does not delete temp spool files (`pebble-bash-*.log`); it relies on the OS temp directory cleanup.
+- On POSIX systems, Pebble starts commands in their own session (`start_new_session=True`) so `killpg` cleans up child processes, though any descendant that explicitly calls `setsid` to detach itself can still escape.
+
+## Select-to-copy via OSC 52
+
+**What Pebble does:** Drag-selecting text in the transcript copies it to the clipboard on mouse release and shows a brief top-right toast.
+
+**Why:** Terminal TUIs often intercept mouse events for scrolling and selection, making it awkward to copy code snippets or error output. Using Textual's clipboard support (OSC 52) lets selection-copy work even over SSH sessions.
+
+**Trade-offs:** Legacy Windows Console Host (`conhost.exe`) ignores OSC 52 sequences (though Textual's internal clipboard still updates). Inside the prompt editor itself, native `TextArea` selection behavior is preserved and does not trigger the transcript's copy-on-release toast.
+
+## Honest telemetry over guesswork
+
+**What Pebble does:**
+- Providers without per-token pricing metadata (such as Ollama) show `—` in the footer cost cell rather than `$0.00`.
+- Before a session's first reply, the context gauge shows `—` rather than `0`.
+- Only when a provider exposes no context window limit anywhere does the context gauge fall back to a `500k` reference peg.
+
+**Why:** Displaying `$0.00` for an unpriced cloud or local model implies free usage when prices are simply unknown, and a `0`-token gauge looks like data when none has been measured yet. Similarly, using a real discovered limit ensures a `16k` model shows red overload at `28k/16k` instead of deceptively calm blue against a hardcoded default.
+
+## Intentionally scoped implementations
+
+Several smaller subsystems deliberately avoid heavyweight dependencies or edge-case complexity until needed:
+
+- **Minimal YAML frontmatter parser:** Skills parse `key: value` headers and indented wrapped strings with simple matching rather than bundling a full YAML library. Advanced YAML constructs (such as folded scalars) are out of scope unless a YAML parser is added later.
+- **Ollama runtime `num_ctx`:** When a user has not explicitly configured `num_ctx` on an Ollama model, `/api/show` does not expose Ollama's runtime default (~4,096 tokens), so Pebble falls back to the model's trained maximum (`model_info.<arch>.context_length`).
+- **Per-activation `@` file snapshot:** Opening the `@` palette refreshes the workspace file list in the background (capped at 5,000 files), but keeps that snapshot steady while the palette stays open. Files created while you are already browsing `@` appear the next time you dismiss (`Escape`) and re-open `@`.
+- **Shell-style prompt history:** Walking up and down through past prompts is bash-style rather than zsh-style—if you recall an old prompt, edit it without sending, and keep walking through history, that temporary edit is discarded.
+- **Tolerant spinner phrases:** If you hand-edit `~/.pebble/spinner_texts.json` into invalid JSON or empty it, Pebble leaves your file untouched and falls back to its built-in phrases rather than overwriting your edits or failing to boot.

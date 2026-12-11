@@ -1,90 +1,83 @@
-# Mechanics — the agent loop
+# Mechanics — The Agent Loop
 
-One prompt becomes a reply — possibly after several tool calls — by looping: assemble the
-context, stream a response, execute any tool calls the model made, feed their results back,
-and stream again until a response comes back without tool calls. Everything lives in
-`src/pebble/app.py`; the stream itself is [streaming.md](streaming.md), the tools are
-[tools.md](tools.md).
+When you send a prompt, Pebble does not just make a single API call. Instead, it runs an iterative **agent loop**: it assembles the conversation context, streams a response from the model, executes any tool calls the model requests, feeds those results back, and repeats until the model finishes with a plain text reply and no further tool requests.
 
 ```
-prompt → start_response → _start_worker → _respond loop:
-stream → record calls → _run_tool (coerce/validate/execute) → append results → resume
-→ response with no calls ends the turn → _finish_worker hides the bar
+  User prompt
+       │
+       ▼
+  Show working bar ("Cogitating...") & assemble system message
+       │
+       ▼
+ ┌─▶ Rebuild context from session ─▶ Stream response (reasoning + markdown + tool calls)
+ │                                         │
+ │                                  Tool calls present?
+ │                                    │            │
+ │                                   yes           no
+ │                                    │            ▼
+ │                                    │     Update footer, hide working bar, end turn
+ │                                    ▼
+ │                          Record assistant turn & tool calls
+ │                                    │
+ │                                    ▼
+ │                          For each call: update bar ("bash · pytest"),
+ │                          coerce/validate/execute in worker thread,
+ │                          record result (secs) & mount collapsed card
+ │                                    │
+ │                                    ▼
+ └────────────────────────── Pick fresh spinner phrase for next stream leg
 ```
 
-## The loop
+## A concrete two-leg turn
 
-`submit_prompt` (`src/pebble/app.py:403`) dispatches commands through `run_command`
-(`app.py:638`); a plain prompt is echoed as a `UserMessage`, appended as a `user` entry,
-and handed to `start_response` (`app.py:865`), which starts `_respond` (`app.py:962`) via
-`_start_worker` (`app.py:873`).
+Suppose you ask: *"Why is `test_foo` failing, and can you fix it?"*
 
-Each leg of the `while True` loop in `_respond` (`app.py:962`):
+1. **Leg 1 — Investigation:** Pebble sends `[system_message] + session_context` to the model. The model thinks briefly (streaming into a live `ThinkingBlock`), explains it wants to run the test, and emits a `bash` tool call for `pytest -k test_foo`.
+2. **Tool execution:** Once the stream finishes, Pebble updates the footer with Leg 1's tokens and speed, collapses the thinking block, records the `assistant` message and `tool_call` entry, and switches the working bar label to `bash · pytest -k test_foo`. It runs the command in a background thread, records the `tool_result` with its elapsed seconds, and mounts a collapsed `ToolCall` card in the transcript.
+3. **Leg 2 — Answer:** Pebble picks a fresh spinner phrase for the working bar and streams again—this time with the test output included at the end of the session context. Seeing the failure, the model reads or edits a file (if needed) or returns a final Markdown explanation with no tool calls, which ends the turn and hides the working bar.
 
-1. Build the request: `[system_message()] + session.build_context()` — the context is
-   assembled per leg, nothing cached between turns (`system_message` at `app.py:897`).
-2. `stream_chat(conn, model, messages, effort, stop, TOOLS)` streams; `_iter_stream`
-   (`app.py:130`) drives the blocking generator off the event-loop thread. `reasoning`
-   deltas append to a live `ThinkingBlock`, `content` deltas to a `Markdown` reply — both
-   verbatim (see [streaming.md](streaming.md)), with `_keep_bottom()` after every event
-   so the transcript follows while the user is at the bottom.
-3. `usage` is recorded per leg by `_record_usage` (`app.py:1089`) and the footer
-   re-renders after every leg, not only at the loop's end (`refresh_status` at
-   `app.py:327`, called at `app.py:1008`).
-4. If the leg ended without tool calls (`app.py:1010`), the turn is over.
-5. Otherwise the reply is appended as an `assistant` entry (`app.py:1013`), every call an
-   `tool_call` entry, then each call runs through `_run_tool` (`app.py:1046`) in a worker
-   thread (`asyncio.to_thread`, `app.py:1025`), its `tool_result` appended with the real
-   duration `secs` (`app.py:1028`) and a collapsed `ToolCall` card mounted in the
-   transcript. The loop then resumes with a fresh stream leg — and a fresh working-bar
-   phrase (`app.py:1036`).
+## Fresh context every turn
 
-## Workers and abort
+Nothing in the prompt payload is stale or cached between turns:
 
-`_start_worker` (`app.py:873`) is the shared scaffold: it sets the previous stop event (a
-replaced response stops reading its old stream), arms a fresh `threading.Event`, shows
-the working bar with its label, and runs the coroutine as an exclusive worker in the
-`"response"` group. Escape dispatches `action_abort` (`app.py:1238`): set the stop event,
-cancel the worker, mount a `⏹ stopped` row.
+- **System message (once per user turn):** At the start of a turn, Pebble combines its built-in coding instructions, your working directory's `AGENTS.md` (re-read from disk so any edits you or the model made take effect right away), and the index of loaded skills.
+- **Conversation history (every stream leg):** Before each request in the loop, Pebble walks the active branch of the session file from leaf to root to generate the OpenAI `messages` array.
+- **Tool schemas:** The four tool definitions (`read`, `write`, `edit`, `bash`) are attached to every request in the agent loop.
 
-Abort is cooperative: the blocking reader in `stream_chat` checks `stop` between bytes
-and exits at its next byte; a stalled stream lingers up to `STREAM_TIMEOUT` (300 s,
-`src/pebble/chat.py:19`) before the socket closes. A partial reply is kept — the
-`finally` at `app.py:1042` appends whatever `reply_text` accumulated, so the next request
-continues from it.
+Because telemetry is updated after **every stream leg**—not just at the very end of the turn—you see cumulative tokens, cost, generation speed, and the context gauge advance in real time across long multi-step tool runs.
 
-## The working bar
+## Aborting and replacing in-flight turns
 
-One persistent `WorkingLine` widget (`src/pebble/widgets.py:87`, `#working` in
-`styles.tcss`) is owned by the current response. `start_response` shows it with a random
-phrase from `~/.pebble/spinner_texts.json` (`app.py:871`); while a tool call executes, the
-label is the live action — `_tool_label` (`app.py:1066`) renders `bash · uv run pytest` /
-`edit · <path>` — and after the tool loop a fresh phrase is picked (`app.py:1036`), so
-every resumed stream leg gets a new one. The bar's `finally` hides it only when the stop
-event is still its own (`_finish_worker`, `app.py:890`): a replaced response's cancelled
-worker must not hide its successor's bar.
+The agent loop runs inside Textual's exclusive `"response"` worker group, paired with a per-turn stop event:
 
-## Error policy
+- **Pressing `Escape`** while a response streams sets that stop event, cancels the worker, and appends a `⏹ stopped` notice to the transcript.
+  - If an SSE stream is actively reading, the reader thread exits on its next incoming chunk (or when the 300-second socket timeout closes an idle connection).
+  - If a `bash` command is currently running, its polling loop detects the stop event within ~0.1 seconds and terminates the entire subprocess tree.
+  - **Partial replies are preserved:** Any reply text already streamed before `Escape` is still appended as an `assistant` entry during cleanup so the next turn retains that context.
+- **Submitting a new prompt while one streams** automatically triggers the previous turn's stop event and replaces the exclusive worker with the new turn.
 
-Two kinds of failure, two different surfaces:
+## The working bar lifecycle
 
-- **Transport errors** — unreachable server, auth failure, bad JSON (`OSError` /
-  `ValueError` in `_respond`) — become a visible `✗` row in the transcript via
-  `_say_error` (`app.py:886`). Never swallowed, never a hang.
-- **Tool and validation errors** — an unknown tool, invalid JSON arguments, a failed
-  validation, a missing file — are *content*: `_run_tool` (`app.py:1046`) returns them as
-  the terse tool result (`path: missing`), the model retries from it. Every `tool_call`
-  entry is always followed by its `tool_result`, even on failure. Never a `✗` row, never
-  a crash.
+One persistent working bar widget (`◆ <phrase>`) lives just above the prompt editor and is shared across turns:
 
-## Key references
+1. **Turn starts:** Pebble displays the bar with a random phrase loaded from `~/.pebble/spinner_texts.json`.
+2. **During tool execution:** Before each tool runs, the bar switches to show the live operation (for example, `read · src/pebble/app.py` or `bash · uv run pytest`, truncated at 48 characters).
+3. **Resuming the stream:** After all tool calls in a leg finish, Pebble picks a fresh random phrase for the next streaming leg.
+4. **Teardown:** When the worker finishes or is cancelled, it hides the working bar **only if its own stop event is still the active one**—ensuring an old cancelled worker unwinding asynchronously never hides the bar of a newer replacement turn.
 
-- `start_response` — `src/pebble/app.py:865`; `_start_worker` — `app.py:873`
-- `_respond` (the loop) — `app.py:962`; `_run_tool` — `app.py:1046`; `_tool_label` — `app.py:1066`
-- `_record_usage` — `app.py:1089`; `_finish_worker` (hide-only-if-own-stop) — `app.py:890`
-- `action_abort` (Escape) — `app.py:1238`; `WorkingLine` — `src/pebble/widgets.py:87`
+## Two tiers of error handling
 
-Pinning tests: `test_tool_calls_execute_and_feed_back`,
-`test_validation_failure_is_fed_back_not_executed`, `test_escape_stops_the_stream`,
-`test_working_bar_shows_a_phrase_and_hides_when_done`,
-`test_footer_updates_between_agent_legs` (all in `tests/test_app.py`).
+Pebble treats network/protocol failures very differently from model mistakes:
+
+| Failure kind | Examples | Behavior |
+|---|---|---|
+| **Transport / API error** | Server unreachable, HTTP 401/500, malformed SSE JSON | Stops the turn and mounts a visible red `✗ ...` error row in the transcript so failures never go silent. |
+| **Tool or validation error** | Unknown tool name, invalid JSON arguments, missing required parameter, file not found, non-unique `edit` match | Returns a terse message (`path: file not found`, `edits[0].oldText: not found`) as the `tool_result` so the model reads the error and recovers on the next leg. |
+
+Every `tool_call` entry appended to the session is guaranteed to be paired with a `tool_result` entry—even when validation or execution fails—keeping the message history valid for every OpenAI-compatible backend.
+
+## Related pages
+
+- [Streaming](streaming.md) — how SSE chunks become live reasoning, Markdown, and complete tool calls
+- [Tools](tools.md) — coercion, validation, `bash` output capping, and tree-killing
+- [Footer Telemetry](footer-telemetry.md) — how per-leg usage updates tokens, speed, cost, and the context gauge

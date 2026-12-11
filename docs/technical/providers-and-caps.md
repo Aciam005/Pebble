@@ -1,104 +1,85 @@
-# Technical — providers, connections, and discovered caps
+# Technical — Providers and Capabilities
 
-Profiles are data; caps are discovered once, cached forever, read at render time.
-Implementation: `src/pebble/connections.py`; the flows in `src/pebble/app.py`
-(`_connect_flow`, `_models_flow`, `_resolve_model_levels`, `_thinking_flow`) and
-`src/pebble/screens.py` (`ProviderModal`, `ConnectModal`, `ModelsModal`, `ReasoningModal`).
+Pebble models providers as **data, not subclasses**, discovers model capabilities from standard and provider-specific endpoints when you pick a model, and caches everything under `~/.pebble/model_prefs.json` so runtime rendering needs zero network calls.
 
-## `PROFILES` — adding a provider is one entry
+## Data-driven provider profiles
 
-`PROFILES` (`src/pebble/connections.py:31`) maps a profile key to its flags; no
-per-provider classes or branches anywhere:
+`PROFILES` in `src/pebble/connections.py` maps a profile ID to preset metadata used by `/connect` and model selection:
 
-- `label` — the `/connect` provider menu row (`ProviderModal`, `screens.py:43`);
-- `url` — prefills the credentials form (`ConnectModal`, `screens.py:60`), stays
-  editable;
-- `show` — gates the per-model `/api/show` thinking menu
-  (`_resolve_model_levels`, `src/pebble/app.py:791`).
+```python
+PROFILES = {
+    "custom": {"label": "Custom (OpenAI-Compatible)"},
+    "ollama": {
+        "label": "Ollama",
+        "url": "https://ollama.com/v1",
+        "show": True,
+    },
+}
+```
 
-`custom` has neither; `ollama` prefills `https://ollama.com/v1` and sets `show: True`.
-A new provider (Opencode GO, …) is a new entry. Connections saved before profiles keep
-working — a missing `profile` key reads as `custom` (`app.py:797`).
+- `label`: Displayed in step 1 of `/connect` (`ProviderModal`).
+- `url` (optional): Prefilled into the base URL input of step 2 (`ConnectModal`), remaining editable (for example, to switch to `http://localhost:11434/v1`).
+- `show` (optional): Gates whether selecting a model probes `{origin}/api/show` for per-model thinking metadata and context length.
 
-## The `/models` gather — every connection in parallel
+Adding a new preset provider (such as OpenRouter or another cloud endpoint) requires only adding an entry to `PROFILES`—no new classes or conditional branches. Connections saved before profiles existed omit `"profile"` in `connections.json` and default gracefully to `"custom"`.
 
-`ModelsModal._gather` (`src/pebble/screens.py:196`) creates one task per connection and
-consumes `asyncio.as_completed`, each fetch wrapped in `asyncio.wait_for(...,
-timeout=GATHER_TIMEOUT)` (`GATHER_TIMEOUT` = 15 s, `screens.py:19`). Rows land in
-completion order via `_refresh_options` (`screens.py:165`) — a hung endpoint never
-freezes the healthy ones; its failure becomes a disabled `✗` error row (shown only
-unfiltered). A filter typed mid-gather re-applies to every landing.
+## Parallel `/models` gathering
 
-`_refresh_options` remembers the highlighted `(model, conn)` before the rebuild and
-restores it when it survives — a landing only appends rows and must not yank a browsing
-user back to the top (`clear_options()` zeroes scroll and highlight); only a rebuild
-that drops the row (a filter) starts at the top.
+When you run `/models`, `ModelsModal` queries every saved connection concurrently so a single unreachable or slow server never stalls healthy ones:
 
-`fetch_models` (`connections.py:100`) is `GET {base}/models` returning the raw `data[]`
-entries — `Authorization` only when a key exists. Blocking; always run in a worker.
+```
+  connection A (fast) ──▶ asyncio.as_completed ──▶ append rows & refresh list immediately
+  connection B (hung) ──▶ 15s GATHER_TIMEOUT   ──▶ append disabled "✗ host: timed out" row
+```
 
-## Arrow behavior — `_move_highlight`, shared with `/sessions`
+- **Concurrent workers:** Each connection runs `fetch_models(conn)` (`GET {api_url}/models` with a 10-second socket timeout and conditional `Bearer` header) inside `asyncio.to_thread()`, wrapped in an outer 15-second `GATHER_TIMEOUT`.
+- **Completion-order streaming:** Results land in completion order. As each connection finishes, the modal updates `self.rows`, extracts capabilities into `self.caps`, and rebuilds the visible options immediately while re-applying any search filter you already started typing.
+- **Anchored highlights:** Rebuilding an `OptionList` normally resets the scroll offset and highlight to index `0`. Before refreshing, `ModelsModal` remembers the currently highlighted `(model, connection)` pair and restores it if it still exists in the filtered list—so a late-completing connection appending rows at the bottom never yanks you back to the top. Only a filter edit that hides your selected item resets the highlight to the first row.
+- **Visible errors:** Connection failures and timeouts appear as disabled `✗ ...` diagnostic rows when the search box is empty, rather than disappearing in a short-lived toast.
+- **Race-safe dismissal:** Background gathering checks an explicit `_dismissed` flag rather than Textual's `is_mounted` property (which can lag behind worker startup in live terminal runs).
 
-`_move_highlight` (`screens.py:22`): one enabled row per press, wrapping around the ends
-(deliberate — the old "wrap flings me to the bottom" complaint was really the
-follow-scroll dying on a menu that didn't fit its own list), and every press re-scrolls
-to the highlight (`scroll_to_highlight`), so the view can never drift off it. The search
-`Input` is focused on mount (typing filters immediately, no click); ↑/↓ are screen
-bindings routed to the list; Enter on the Input picks the highlighted row
-(`ModelsModal._pick`, `screens.py:155`). The list is `can_focus = False` — a click that
-picks nothing (an error row, a folder heading) never steals the arrows from the search.
+## Shared picker navigation
 
-## Caps extraction — `model_caps`
+Both `ModelsModal` (`/models`) and `SessionsModal` (`/sessions`) share the same type-first keyboard design in `src/pebble/screens.py`:
 
-`model_caps` (`connections.py:114`) reads a `/models` `data[]` entry wherever the
-provider put them: `context_length` / `max_model_len` → `contextLength` (positive int
-only); `pricing.prompt` / `pricing.completion` → `promptPrice` / `completionPrice`
-(numeric only). A bare `{"id": …}` entry yields `{}` — unknown stays unknown.
-`CAP_KEYS` (`connections.py:111`) is the shared key list.
+- **Search stays focused:** On mount, focus goes straight to `#search` (`Input`) so typing filters immediately without a click.
+- **Clicks never steal arrows:** Both pickers mark their `OptionList` with `can_focus = False`. Clicking an enabled row triggers `OptionSelected` and picks it, while clicking a disabled folder heading or `✗` error row leaves focus on `#search` so `↑`/`↓` and `Enter` continue working.
+- **Wrapping highlight with scroll follow:** Screen-level `↑` and `↓` bindings call a shared highlight-stepping helper that skips disabled rows (folder headers, error lines), wraps cleanly at the top and bottom ends, and calls `scroll_to_highlight()` on every press so the viewport never drifts away from the selection.
 
-## Ollama `/api/show` — one call, thinking + context
+## Capability discovery and extraction
 
-`fetch_reasoning_levels` (`connections.py:160`) posts `{"model": …}` to
-`{origin}/api/show` (`show_url`, `connections.py:132` — derived from the OpenAI-compat
-base, works for ollama.com and localhost alike) and returns only real metadata:
-`{"values", "default"}` when `thinking.values` is present and not `[false]`, plus
-`contextLength` from `_show_context_length` (`connections.py:139`) — the `num_ctx` the
-user set (dict `parameters` or the raw `PARAMETER` string), else the trained max
-(`model_info["<arch>.context_length"]`). A context-only payload (`{}`, no `values`)
-opens no thinking menu but still caches its limit. A failed, empty, or `values:
-[false]` show must never block or undo a model pick — the model stays selected, no menu
-(`test_model_without_thinking_metadata_skips_the_menu`).
+Pebble gathers model metadata from two places—never blocking or failing a model selection if metadata is missing:
 
-## Caching — at pick time, forever
+### 1. OpenAI `/models` metadata (`model_caps`)
 
-Everything merges into the model's `model_prefs.json` entry (one dict per
-`"<api_url>|<model>"`, shared with the thinking pick — see
-[home-layout.md](home-layout.md)): the gather's `data[]` caps ride the pick to the app
-and are saved in `_models_flow` (`src/pebble/app.py:773`, `save_model_caps` at
-`connections.py:235`); the show payload's context lands in `_resolve_model_levels`
-(`app.py:791`). `refresh_status` (`app.py:327`) reads the cache each render — no
-network round-trip; a stale cache only refreshes on the next pick. The thinking-level
-menu (`ReasoningModal`, `screens.py:351`; `/thinking` reuses it, `_thinking_flow` at
-`app.py:822`, generic `THINKING_LEVELS` = none/medium/high from
-`src/pebble/widgets.py:15` when the model exposes none) remembers a pick per model
-(`save_model_reasoning`, `connections.py:214`), recorded as a record-only `thinking`
-entry in the session.
+Some providers (such as OpenRouter, LiteLLM, and vLLM) embed context window sizes and pricing directly inside each `data[]` object returned by `GET {api_url}/models`. `model_caps()` extracts:
 
-## Key references
+| Source fields in `/models` entry | Stored capability key | Notes |
+|---|---|---|
+| `context_length` or `max_model_len` | `contextLength` | Positive integers only |
+| `pricing.prompt` | `promptPrice` | Converted to `float` (per token USD); skipped if missing/non-numeric |
+| `pricing.completion` | `completionPrice` | Converted to `float` (per token USD); skipped if missing/non-numeric |
 
-- `PROFILES` — `src/pebble/connections.py:31` · `fetch_models` — `:100` · `model_caps` — `:114`
-- `show_url` / `_show_context_length` / `fetch_reasoning_levels` — `connections.py:132` / `:139` / `:160`
-- `GATHER_TIMEOUT` / `_move_highlight` — `src/pebble/screens.py:19` / `:22`
-- `ModelsModal` (`_gather`, `_refresh_options`) — `screens.py:94` / `:196` / `:165`
-- `_models_flow` / `_resolve_model_levels` / `_thinking_flow` — `src/pebble/app.py:773` / `791` / `822`
+A bare `{"id": "my-model"}` response simply produces `{}`.
 
-Pinning tests: `test_gather_runs_connections_in_parallel`,
-`test_gather_survives_the_mount_race`, `test_a_landing_mid_browse_keeps_the_highlighted_row`,
-`test_arrows_wrap_and_the_window_follows`, `test_a_click_that_picks_nothing_keeps_the_arrows_on_the_search`,
-`test_models_search_filters_as_you_type`, `test_the_modal_fits_its_own_list`,
-`test_ollama_pick_opens_the_thinking_menu_and_remembers_the_level`,
-`test_model_without_thinking_metadata_skips_the_menu`,
-`test_ollama_pick_caches_the_show_context_length`, `test_thinking_command_falls_back_to_generic_levels`,
-`test_fetch_models_lists_ids_and_derives_the_show_url`, `test_model_caps_reads_the_provider_spellings`,
-`test_fetch_reasoning_levels_reads_only_real_metadata`, `test_show_payload_context_length_prefers_num_ctx`
-(all in `tests/test_app.py`).
+### 2. Ollama `/api/show` probing (`fetch_reasoning_levels`)
+
+When the chosen connection's profile sets `show: True`, picking a model makes one `POST {origin}/api/show` call (replacing any `/v1` path suffix with `/api/show`, which works for both `https://ollama.com/v1` and `http://localhost:11434/v1`) and extracts two kinds of metadata:
+
+1. **Thinking levels:** Reads `thinking.values` and `thinking.default`, ignoring empty values or `[false]`.
+2. **Context window:** Prefers an explicit `num_ctx` configured by the user (reading either a dict `parameters["num_ctx"]` or Ollama's raw `PARAMETER` text block such as `num_ctx 32768`), falling back to `model_info["<arch>.context_length"]` (the model's trained maximum). If `num_ctx` is unset, Ollama's ~4,096 runtime default is not exposed by `/api/show`, so the trained maximum is used instead.
+
+A response that returns context metadata without `thinking.values` (a context-only payload) still saves `contextLength` while skipping the thinking-level popup, and any network or JSON error during `/api/show` leaves the picked model active.
+
+## Caching and thinking menus
+
+```
+  Pick model in /models
+    ├─▶ Save last_model.json & merge /models caps into model_prefs.json
+    └─▶ If profile has show:true ─▶ POST /api/show
+          ├─▶ Cache contextLength (if present) into model_prefs.json
+          └─▶ If thinking.values present ─▶ Open ReasoningModal ─▶ Save "thinking" pref
+```
+
+- **Zero runtime round-trips:** `PebbleApp.model_caps()` reads directly from `model_prefs.json` each time the footer renders, so restored sessions display the right context bar and costs offline. Cached caps update whenever you re-pick a model.
+- **`/thinking` reuse:** Running `/thinking` reuses `ReasoningModal`—using the cached `/api/show` levels (or fetching them once if unknown on a `show` profile), falling back to the generic `THINKING_LEVELS` (`"none"`, `"medium"`, `"high"`) when a provider exposes none. Confirming saves to `model_prefs.json`, appends a record-only `thinking` entry to the session, and updates the editor border and footer immediately; pressing `Escape` keeps the current level.

@@ -1,98 +1,90 @@
-# Mechanics — sessions
+# Mechanics — Sessions
 
-The session file is the record; the path is the context. Every event of a conversation is
-one appended JSON line in one file per session, and the model sees only the root-to-leaf
-path of that tree. Storage and the context walk live in `src/pebble/session.py`; the flows
-(`/cd`, `/sessions`, `/name`, resume) in `src/pebble/app.py`. The exact line schema is
-[../technical/session-format.md](../technical/session-format.md).
+Pebble separates **what is recorded** from **what the model sees**:
+
+- **The session file is the complete record.** Every event—prompts, replies, tool calls, tool outputs, model switches, directory changes, and usage totals—is appended one JSON line at a time to a file on disk.
+- **The root-to-leaf path is the context.** Before each request, Pebble walks the active branch from the current leaf back to the root (stopping at the newest compaction brief, if any) to build the OpenAI `messages` list.
+
+## Storage layout and startup resume
+
+Sessions live under `~/.pebble/sessions/`, grouped into subdirectories named after each working directory (with non-alphanumeric runs mangled into `--`):
 
 ```
-launch/resume → load_latest(cwd) → _replay renders the record
-user action → Session.append (one JSON line at the leaf) → build_context() leaf→root walk
-/cd → Session.move relocates the file   /sessions → all_sessions() grouped by recorded cwd
+~/.pebble/sessions/
+├── --home--alice--projects--api--/
+│   ├── 20261210-142011_a1b2c3d4.jsonl
+│   └── 20261211-091502_e5f60718.jsonl   ◀── newest for /home/alice/projects/api
+└── --home--alice--projects--web--/
+    └── 20261209-183044_99887766.jsonl
 ```
 
-## File layout
+Because filenames begin with a `YYYYMMDD-HHMMSS` timestamp, sorting alphabetically finds the newest session. When you launch Pebble in `/home/alice/projects/api`, it automatically opens the newest `.jsonl` file in that folder's directory—or starts a fresh session if none exists yet.
 
-One folder per working directory under `~/.pebble/sessions/`, named `--<mangled cwd>--`
-(`sessions_dir`, `src/pebble/session.py:27`), one JSONL file per session named
-`YYYYMMDD-HHMMSS_<uuid8>.jsonl` (`Session.create`, `session.py:81`). The file is appended
-one line at a time, never rewritten (`Session.append`, `session.py:88`). Deleting a
-session = deleting its file. Launch resumes the newest file for the cwd
-(`load_latest`, `session.py:149`) — or creates one.
+Session files are strictly append-only. If a crash leaves a partial, half-written JSON line at the end of a file, Pebble simply skips that broken line on load and preserves everything before it. Deleting a session is as simple as deleting its file.
 
-## Entries and the tree
+## What goes into a session tree
 
-Every entry gets `id` / `parentId` / `ts` at the current leaf (`session.py:88`), so the
-file is a tree whose current branch is the conversation. Entry types:
+Every entry gets a unique `id`, a `parentId` pointing to the previous leaf, and a UTC timestamp. Entries fall into two categories:
 
-- **In the context**: `session` (metadata), `user`, `assistant` (content + reasoning +
-  tool calls), `tool_call` / `tool_result` (joined by `callId`), `skill`, `compaction`,
-  and `usage` — usage reaches the context only as a count, not a message.
-- **Record-only** (in the file, never in the context): `model`, `thinking`, `cd`,
-  `label`. They drive resume, the footer, and the sessions menu.
+| Category | Entry types | What they do |
+|---|---|---|
+| **Context-reaching** | `user`, `assistant`, `tool_call`, `tool_result`, `skill`, `compaction` | Walked when assembling the OpenAI `messages` array sent to the model. |
+| **Record / telemetry** | `session`, `model`, `thinking`, `cd`, `label`, `usage` | Never sent as chat messages; used to restore the active model, thinking tier, working directory, session title, and footer stats. |
 
-A torn line from a crash mid-write is skipped on load; the rest of the file survives
-(`Session.__init__`, `session.py:33`).
+When assembling context:
+- `user` entries become `user` messages.
+- `skill` entries become `user`-role messages (`[skill: <name>]...`) rather than `tool` messages, because servers reject `tool` messages that have no matching assistant `tool_call`.
+- `assistant` entries group any immediately following `tool_call` entries into their `tool_calls` array, and each `tool_result` matches back via `callId`.
+- If a `compaction` entry exists on the path, the walk stops there—emitting the brief as a `user` message followed only by entries kept from its boundary onward.
 
-## `build_context()` — what the model sees
+## Resume and transcript replay
 
-`session_context` (`src/pebble/session.py:186`) walks leaf → root via `path_entries`
-(`session.py:174`), reverses, and maps to OpenAI messages: `user` → user message, `skill`
-→ a user-role message (a tool-role one has no assistant `tool_call` to answer — servers
-reject that), `assistant` → assistant message, `tool_call` entries group into the
-assistant message that made them, `tool_result` → `role: "tool"` replies. The nearest
-`compaction` entry is the walk's new root: its summary becomes one user message and the
-`keptFrom` tail rides verbatim on top (see [compaction.md](compaction.md)). Record-only
-types never reach the context.
+When Pebble resumes a session (at startup or via `/sessions`), it restores four things from the file:
 
-## Resume and replay
+1. **Footer counters:** Cumulative input/output tokens, last generation speed, total cost, and the context gauge from recorded `usage` (and `compaction`) entries.
+2. **Model pick:** The session's most recent `model` entry (falling back to `~/.pebble/last_model.json`), provided that connection still exists in `connections.json`.
+3. **Thinking border:** The remembered thinking level for that `(connection, model)` pair.
+4. **Visual transcript:** Replays the active path so you can immediately see where you left off.
 
-`_resume_session` (`src/pebble/app.py:245`) restores the footer from the file
-(`usage_totals`, `last_prompt_tokens`), brings back the recorded model pick
-(`_restore_model`, `app.py:259`), then `_replay` (`app.py:277`) re-renders the path:
-prompts as `UserMessage`, replies as `Markdown`, compaction entries as `CompactionCard`,
-and each `tool_call`/`tool_result` pair — joined by `callId` — as the same collapsed
-`ToolCall` card the live stream mounted, with the recorded `secs` and result text only
-(never a diff: diffs are UI-only, so a replayed card carries none; an aborted call has
-no result and mounts no card, exactly as it stayed live). Reasoning and skill history
-stay in the file.
+Not every entry type renders identically on replay:
 
-## Moving and switching
+| Entry | Live appearance | Replay appearance |
+|---|---|---|
+| `user` | Prompt line (`❯ ...`) | Same prompt line |
+| `assistant` | Streamed Markdown | Rendered Markdown |
+| `compaction` | `⧗ compacted ...` header + Markdown brief | Same `CompactionCard` |
+| `tool_call` + `tool_result` | Collapsed card (`tool  args  (1.2s)`) + output + UI diff | Collapsed card with recorded `secs` (or `0.0s` for older files) and result text; **no diff**, because diffs are UI-only and never stored in JSONL; aborted calls without a `tool_result` mount no card |
+| Reasoning & `skill` | Collapsible thinking block / skill card | Stored in file, omitted from replay |
 
-- `/cd <path>` (`_change_dir`, `app.py:705`): `os.chdir` + `Session.move`
-  (`session.py:107`) relocate the file into the new cwd's folder, plus a record-only `cd`
-  entry. Everything that reads `Path.cwd()` at use time (tool paths, `AGENTS.md`, new
-  sessions) simply follows. Bare `/cd` or a missing directory is a usage error, never a
-  move.
-- `/sessions` (`_sessions_flow`, `app.py:836`; `SessionsModal` in
-  `src/pebble/screens.py:242`): `all_sessions` (`session.py:158`) gathers every file,
-  grouped by the cwd its own record names — never the mangled folder names, which are
-  lossy. The current folder's group leads (marked `►`), the current session flagged
-  `· current`; typing filters by title + name; a pick in another folder `chdir`s there
-  *without* relocating the abandoned session (`_switch_session`, `app.py:846`) — its
-  folder is where it belongs; `/cd` relocates a session, a switch leaves it. While a
-  response streams, `/sessions` is refused (`_reject_if_streaming`, `app.py:217`): a
-  swapped `self.session` would append the in-flight reply into the wrong file.
+## `/cd` vs. `/sessions`
 
-## Naming
+Both commands can change your working directory, but they serve opposite workflows:
 
-`/name <text>` (`_name_session`, `app.py:719`) appends a record-only `label` entry. The
-session's title — newest label, else the first prompt on one line, truncated at 48 chars
-(`Session.title`, `session.py:64`) — drives the `/sessions` rows and their search, and
-the footer's session cell. Bare `/name` prints the current title. The label never reaches
-the context.
+| Command | Purpose | What happens to the active session | What happens to cwd |
+|---|---|---|---|
+| `/cd <path>` | Move your current work into another directory | **Moves the active session file** into the new folder's session directory and appends a `cd` entry | Changes process `cwd` (tools, `AGENTS.md`, and `@` files follow immediately) |
+| `/sessions` | Jump to a different past session | **Leaves the previous session file in its own folder** and loads the selected one | If the chosen session belongs to another folder, changes `cwd` to match it (refusing if that directory no longer exists) |
 
-## Key references
+### Why `/sessions` groups by recorded metadata
 
-- `Session` — `src/pebble/session.py:32`; `append` — `session.py:88`; `build_context` — `session.py:103`
-- `session_context` — `session.py:186`; `path_entries` — `session.py:174`
-- `load_latest` — `session.py:149`; `all_sessions` — `session.py:158`
-- `_resume_session` / `_replay` — `src/pebble/app.py:245` / `app.py:277`
-- `_change_dir` / `_switch_session` / `_name_session` — `app.py:705` / `app.py:846` / `app.py:719`
+Mangling filesystem paths into `--home--alice--my-app--` is lossy—both `/my/app` and `/my-app` could collide if you only reversed folder names. Instead, `/sessions` inspects every session file under `~/.pebble/sessions/` and groups sessions by the **true working directory recorded inside the file** (the newest `cd` entry, falling back to the initial `session` entry).
 
-Pinning tests: `test_session_resumes_across_restarts`, `test_resume_replays_the_tool_history`,
-`test_resume_replays_old_files_and_skips_dangling_calls`, `test_sessions_menu_resumes_across_folders`,
-`test_cd_moves_the_session_and_the_footer_shows_the_path`,
-`test_name_labels_the_session_and_the_surfaces_show_it`, `test_sessions_refused_while_a_response_streams`
-(all in `tests/test_app.py`).
+In the `/sessions` picker:
+- Your current directory's group always appears first, marked with `►`.
+- The active session is flagged `· current`.
+- Typing filters immediately across session titles and short IDs (`s-xxxxxxxx`), hiding empty folder groups.
+- Picking a session is refused while a response or compaction is actively streaming, preventing an in-flight stream from writing into the wrong session file.
+
+## Naming sessions with `/name`
+
+By default, a session takes its title from your first prompt (collapsed onto one line and truncated at 48 characters, or `s-<id>` before the first prompt). Running `/name <label>` appends a record-only `label` entry:
+
+- The newest `label` becomes the session's title across the `/sessions` picker, search filtering, and the footer's leftmost cell.
+- Running `/name` with no argument toasts the current session title.
+- Labels never enter the model's context.
+
+## Related pages
+
+- [Compaction](compaction.md) — how `/compact` summarizes older history while keeping the same session file
+- [Session Format](../technical/session-format.md) — exact JSONL line schemas and a worked context-assembly trace
+- [Footer Telemetry](footer-telemetry.md) — how session totals and context usage restore across restarts

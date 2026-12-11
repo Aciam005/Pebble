@@ -1,83 +1,104 @@
 # Overview
 
-Pebble is a Pi-inspired coding agent TUI built on [Textual](https://github.com/Textualize/textual).
-You type a prompt; Pebble streams the model's reasoning and reply into a transcript, executes the
-tool calls (`read` / `write` / `edit` / `bash`) for real, feeds their results back into the stream,
-and records everything in an append-only session file that the next launch resumes.
+Pebble is a Pi-inspired coding agent terminal UI built on [Textual](https://github.com/Textualize/textual). You configure one or more OpenAI-compatible endpoints (including local or cloud Ollama), type prompts in a multiline editor, and watch Pebble stream the model's reasoning and Markdown answer while running real file and shell tools (`read`, `write`, `edit`, `bash`) in your working directory.
 
-Run it from the repo with `uv run pebble`, or install once as a global tool — `pebble` and `pb`
-are the same entry point (`pyproject.toml:11-14`) — callable from any folder.
+Every conversation is recorded in an append-only session file under your global `~/.pebble/` home. When you close Pebble and launch it again in the same project, it picks up your last session, model, token counters, and tool history right where you left off.
 
-## The data flow
+You can run Pebble from a checkout with `uv run pebble`, or install it globally as an editable tool (`uv tool install --editable .`) so both `pebble` and `pb` work from any directory.
+
+## How the terminal UI is laid out
+
+Pebble keeps the screen focused on a scrolling conversation feed above a compact command/prompt dock:
 
 ```
-prompt → submit_prompt → _respond agent loop → stream_chat (SSE) → tools execute
-       → session JSONL (append-only) → footer telemetry
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Transcript                                                (scrollable)  │
+│   Pebble v0.1.16 — Agent-067                                            │
+│   ❯ Check why the tests are failing                                     │
+│   ▶ thinking                                            (Ctrl+T)        │
+│   ▶ read  src/pebble/tools.py  (0.1s)                   (Ctrl+O)        │
+│   Markdown reply streams here...                                        │
+│                                                    [ Jump to Bottom ]   │
+├─────────────────────────────────────────────────────────────────────────┤
+│ /models   pick from all connections          (or @ file suggestions)    │
+├─────────────────────────────────────────────────────────────────────────┤
+│ ◆ Cogitating...                                (hidden when idle)       │
+├─────────────────────────────────────────────────────────────────────────┤
+│ > Type a prompt, /command, or @file...         (border = thinking)      │
+├─────────────────────────────────────────────────────────────────────────┤
+│ session name • model • ↑in ↓out tok • tok/s • $cost • think | ctx | cwd │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-One turn, step by step:
+- **Transcript**: Holds the startup banner, echoed prompts, collapsible thinking blocks (`Ctrl+T`), collapsible tool call cards (`Ctrl+O`), Markdown replies, compaction cards, and error notices. If you scroll up while the model is streaming, auto-follow pauses and a **Jump to Bottom** button appears in the bottom-right corner.
+- **Palette overlay**: Pops open dynamically above the editor when you type a `/` command or an `@` file mention, without stealing keyboard focus from your typing.
+- **Working bar**: Shows an animated diamond and either a playful phrase (from `~/.pebble/spinner_texts.json`) or the currently running tool (`bash · uv run pytest`).
+- **Prompt editor**: A multiline editor where `Enter` sends, `Shift+Enter` adds a newline, and the border color signals the active thinking tier (neutral, amber, or coral).
+- **Status footer**: Displays the session name, active model, cumulative tokens, last generation speed, session cost, thinking level, a color-coded context fullness bar, and the current working directory.
 
-1. **Input.** `PromptInput` (a `TextArea`, `src/pebble/widgets.py:238`) — Enter sends,
-   Shift+Enter newlines, `/` and `@` open the palette overlay. `PebbleApp.submit_prompt`
-   (`src/pebble/app.py:403`) dispatches commands via `run_command` (`app.py:638`), or appends
-   a `user` entry to the session and calls `start_response` (`app.py:865`).
-2. **The agent loop.** `start_response` → `_start_worker` (`app.py:873`) arms a fresh stop
-   event, shows the working bar, and runs `_respond` (`app.py:962`) as an exclusive worker in
-   the `"response"` group — Escape aborts whatever runs there.
-3. **Context, assembled per request.** `_respond` builds `[system] + session.build_context()`
-   each leg: `system_message()` (`app.py:897`) is `SYSTEM_PROMPT` + the cwd's `AGENTS.md`
-   re-read from disk every turn + the skills index + tool schemas are attached at request time.
-   Nothing is cached between turns.
-4. **Streaming.** `stream_chat` (`src/pebble/chat.py:32`) is a blocking generator of
-   `("reasoning" | "content" | "tool_call" | "usage", value)` SSE events over
-   `POST {base}/chat/completions`; `_iter_stream` (`app.py:130`) drives it off the event-loop
-   thread. Deltas append to the widgets verbatim — never re-split.
-5. **Tools.** A `tool_call` event is recorded, then `_run_tool` (`app.py:1046`) coerces →
-   validates → executes it (`src/pebble/tools.py:197`); the terse result is appended as a
-   `tool_result` and fed back into the next stream leg. Validation failure is feedback, not
-   a crash. `bash` output is capped and spooled, and Escape tree-kills a running command.
-6. **The record.** Every event lands as one JSON line in the session file
-   (`Session.append`, `src/pebble/session.py:88`) — append-only, a tree of `id`/`parentId`
-   entries. `build_context()` walks leaf → root into OpenAI messages.
-7. **Telemetry.** `usage` events go through `_record_usage` (`app.py:1089`) into a session
-   `usage` entry (tokens, tok/s, cost) and `refresh_status` (`app.py:327`) re-renders the
-   footer after every leg — not only at the loop's end.
+## What happens during a turn
 
-## Module map
+When you type a prompt and press `Enter`, Pebble runs an asynchronous loop that keeps going until the model produces a final answer with no pending tool calls:
 
-| file | lines | role |
+```
+  Prompt typed ─▶ Command? ──yes──▶ Run slash command (/models, /compact, /cd, ...)
+                       │
+                       no
+                       ▼
+             Append user prompt (+ any /skill:<name> payloads)
+                       │
+                       ▼
+         ┌───▶ Assemble [system prompt + AGENTS.md + skills index] + session context
+         │             │
+         │             ▼
+         │     Stream SSE response (reasoning + markdown + tool calls + usage)
+         │             │
+         │             ▼
+         │     Tool calls returned? ──no──▶ Update footer, hide working bar, done
+         │             │
+         │            yes
+         │             ▼
+         │     Coerce & validate args ─▶ Execute tool ─▶ Append result & mount card
+         └─────────────┘
+```
+
+1. **Input routing**: If your input is a slash command like `/models` or `/cd`, Pebble handles it immediately in the UI without sending a prompt to the model. Otherwise, Pebble echoes your prompt in the transcript, appends it to the session file, and starts an exclusive background response worker (so pressing `Escape` can cleanly cancel it).
+2. **Fresh context assembly**: At the start of a turn, Pebble builds the system message by combining its built-in coding instructions, your project's `AGENTS.md` (re-read from disk every turn in case you or the agent edited it), and a lightweight index of available skills. For every request leg, it walks the session file from the current leaf back to the root to construct the OpenAI `messages` array.
+3. **Live streaming**: A background thread streams Server-Sent Events from `POST {api_url}/chat/completions`. Reasoning chunks stream into an expanded thinking block (which folds automatically once the reply moves on), Markdown chunks stream verbatim into the reply widget, and usage telemetry updates the footer after every single leg.
+4. **Real tool execution**: If the model asks to call `read`, `write`, `edit`, or `bash`, Pebble coerces minor type mismatches (such as `"50"` to `50`), validates against the schema, and runs the tool. Validation or execution errors are returned to the model as tool output so it can self-correct on the next leg rather than crashing the turn. For file writes and edits, a tinted unified diff appears inside the collapsible tool card for you to inspect, without bloating the model's context.
+5. **Persistent record**: Every prompt, reply, tool call, tool result, compaction brief, and usage summary is appended immediately as one JSON line in the active session file.
+
+## Global home vs. working directory
+
+Pebble separates **user state** from **project workspace** so a single global `pb` installation works naturally across every repository on your machine:
+
+| Scope | Location | What lives there |
 |---|---|---|
-| `src/pebble/app.py` | 1,256 | the app: `PebbleApp` — layout, keys, palette, command flows, agent loop, compaction, session switch, replay |
-| `src/pebble/screens.py` | 403 | modal screens: `/connect`, `/models`, `/thinking`, `/sessions`, `/context` |
-| `src/pebble/widgets.py` | 283 | transcript, banner, working bar, thinking/tool/compaction cards, editor, footer, `plain()` |
-| `src/pebble/tools.py` | 391 | `SYSTEM_PROMPT`, `TOOLS` schemas, `coerce`/`validate`/`execute`, `bash` cap + kill |
-| `src/pebble/session.py` | 243 | the JSONL session tree: append, context walk, move, totals, grouping |
-| `src/pebble/connections.py` | 265 | provider `PROFILES`, storage in `~/.pebble`, `/models` + `/api/show` fetches, caps |
-| `src/pebble/chat.py` | 97 | `reasoning_effort` resolution + `stream_chat` SSE generator |
-| `src/pebble/skills.py` | 80 | `load_skills`, the system-prompt index, `SKILL_TOKEN` |
-| `src/pebble/styles.tcss` | 180 | all visuals |
-| `src/pebble/__init__.py` | 3 | `__version__` — the single version source |
-| `tests/test_app.py` | 3,243 | 106 headless tests, no network |
+| **Global home** | `~/.pebble/` (configurable for tests) | Saved API connections, per-model thinking preferences and discovered capabilities, last picked model, custom spinner phrases, global skills, and all session JSONL files |
+| **Workspace** | Current working directory (`Path.cwd()`) | Your codebase, `AGENTS.md` project instructions, relative file paths for tools and `@` mentions, and the lookup key used to resume the newest session for that folder |
 
-See [technical/architecture.md](technical/architecture.md) for the file-by-file reference with
-function-level pointers.
+When you run `pb` in `/projects/api`, it automatically finds and resumes the latest session belonging to `/projects/api`. Using `/cd` moves both the process working directory and the active session file to the new folder, whereas switching sessions with `/sessions` moves your working directory to that historical session's folder while leaving the previous session where it belongs.
 
-## Global home vs cwd
+## Codebase at a glance
 
-The split that makes one `pb` install serve every project:
+Pebble separates terminal UI concerns from pure protocol, storage, and tool logic:
 
-- **State** lives in one global home, `~/.pebble/` (the default `user_dir`; a constructor
-  argument so tests pass a tmp folder): connections, per-model prefs, the last model pick,
-  spinner texts, `skills/`, and `sessions/` organized by working directory.
-- **Work** happens in the launch folder: tool paths, `AGENTS.md`, and the session-cwd keys
-  all read `Path.cwd()` at use time.
-
-Launching `pb` in a folder resumes that folder's newest session — the recorded model pick and
-the footer's counters come back from the file (`_resume_session`, `app.py:245`).
+| Module | Responsibility |
+|---|---|
+| `src/pebble/app.py` | Main `PebbleApp`: screen layout, command dispatch, `@` palette & prompt history, agent loop, compaction flow, replay, and select-to-copy |
+| `src/pebble/screens.py` | Modal dialogs for `/connect`, `/models`, `/thinking`, `/sessions`, and `/context` |
+| `src/pebble/widgets.py` | Transcript container with follow/Jump-to-Bottom, collapsible thinking & tool cards, compaction card, status footer, and prompt editor |
+| `src/pebble/styles.tcss` | Dark palette styling, layout constraints, thinking-tier border colors, and top-right toast positioning |
+| `src/pebble/chat.py` | OpenAI-compatible SSE client, reasoning-effort resolution, and cooperative stream cancellation |
+| `src/pebble/tools.py` | Tool schemas, argument coercion and validation, filesystem tools, and `bash` output capping/tree-killing |
+| `src/pebble/session.py` | Append-only JSONL tree persistence, root-to-leaf OpenAI context builder, usage aggregation, and cross-folder session listing |
+| `src/pebble/connections.py` | Provider profile definitions, `~/.pebble/` persistence, `/models` capability extraction, and Ollama `/api/show` probing |
+| `src/pebble/skills.py` | Startup discovery of `~/.pebble/skills/*/SKILL.md`, frontmatter parsing, and system-prompt indexing |
+| `src/pebble/__init__.py` | Single source of truth for the package `__version__` string |
+| `tests/test_app.py` | Offline headless `Pilot` integration and unit test suite with faked stream, HTTP, and home-directory boundaries |
 
 ## Where to read next
 
-- How a subsystem behaves → `mechanics/` (agent loop, sessions, compaction, tools, streaming,
-  palette, skills, footer).
-- What breaks if you change code carelessly → [pitfalls.md](pitfalls.md) — read before editing.
-- Formats, storage layout, providers, tests, styles → `technical/`.
+- **Dive into how features work**: Explore the [Mechanics](mechanics/agent-loop.md) pages (start with the [Agent Loop](mechanics/agent-loop.md) or [Sessions](mechanics/sessions.md)).
+- **Understand the design philosophy**: Read [Design Decisions](decisions.md) and [Engineering Pitfalls](pitfalls.md).
+- **Prepare to modify code**: Review [Technical Architecture](technical/architecture.md) and [Testing](technical/testing.md).

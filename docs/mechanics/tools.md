@@ -1,86 +1,65 @@
-# Mechanics — tools
+# Mechanics — Tools
 
-The agent's `read` / `write` / `edit` / `bash` live in `src/pebble/tools.py`. The JSON
-schema in `TOOLS` is the single source of truth: model arguments are coerced into shape,
-then validated, then executed — and a rejection is a message back to the model, never a
-crash. The loop that calls them is [agent-loop.md](agent-loop.md); the stream that
-delivers the calls is [streaming.md](streaming.md).
+Pebble gives the model four real workspace tools: `read`, `write`, `edit`, and `bash`. Each tool is defined once as a JSON schema in `src/pebble/tools.py`, and that schema drives prompt generation, argument coercion, validation, and execution.
 
-```
-tool_call event → _run_tool: json.loads → coerce → validate → execute
-→ (result, diff): result appended as tool_result + fed back; diff tinted on the Ctrl+O card only
-bash: PowerShell on win32 / /bin/sh elsewhere → _cap (last 200 lines / 32 KB + spool) → Escape tree-kills
-```
+| Tool | Purpose | Key safeguards |
+|---|---|---|
+| `read` | Read UTF-8 text files with 1-indexed line numbers | Defaults to first 2,000 lines; supports `offset`/`limit`; tells model how many lines remain |
+| `write` | Create or overwrite files (auto-creating parent directories) | Computes a pre-write vs. post-write unified diff for the UI card |
+| `edit` | Apply targeted exact-text replacements (`edits[]`) | Every `oldText` must match **exactly once** before anything is written; produces a UI diff |
+| `bash` | Run shell commands in the current working directory | Platform-matched shell, 120s default timeout, tail cap + temp spool, `Escape` tree-kill |
 
-## Schema as truth, coercion before validation
+> [!NOTE]
+> While `read`'s schema mentions image attachments, `.jpg`, `.jpeg`, `.png`, `.gif`, and `.webp` files currently return `"images are not supported yet"`.
 
-`TOOLS` (`src/pebble/tools.py:49`) holds the four schemas as data. `_run_tool`
-(`src/pebble/app.py:1046`) parses the call's `arguments` JSON, then `coerce`
-(`tools.py:116`) fixes what's forgivable — `"50"` → `50`, `"true"` → `true`, a lone value
-→ a one-item array, `null` in an optional property dropped — and `validate`
-(`tools.py:142`) checks the rest against the schema, returning terse model-readable
-errors (`path: missing`). Unknown keys pass; rejecting them buys nothing.
+## Forgiving coercion, strict validation
 
-## Rejection is feedback
+Models frequently emit slightly mistyped JSON tool arguments—quoting numbers as strings, stringifying booleans, or sending `null` for optional fields. Before rejecting a call, Pebble runs a schema-driven coercion pass followed by validation:
 
-A validation failure becomes the tool result itself (`\n`.join of the errors), so the
-model reads it and retries — `test_validation_failure_is_fed_back_not_executed` pins
-that nothing executes on a failed validation. Every `tool_call` entry is always followed
-by its `tool_result`, even on failure. Tool and validation errors are *content*, never a
-`✗` transcript row or an exception; only transport errors are `✗` rows (see
-[agent-loop.md](agent-loop.md)).
+| Input from model | Coercion step | Validation outcome |
+|---|---|---|
+| `{"path": "app.py", "limit": "50"}` | `"50"` → `50` | Valid |
+| `{"path": "app.py", "edits": {"oldText": "a", "newText": "b"}}` | Single object → `[{"oldText": "a", "newText": "b"}]` | Valid |
+| `{"path": "app.py", "offset": null}` | `null` dropped (if optional, disappears; if required, caught as missing) | Valid |
+| `{"flag": "true"}` (for a boolean property) | `"true"` → `true` | Valid |
+| `{"path": "app.py", "extraKey": 123}` | Unknown keys pass through untouched | Valid |
+| `{"limit": 50}` (missing required `path`) | Nothing to coerce | Returns `"path: missing"` |
+| `{"path": 123}` | Cannot coerce `123` to string | Returns `"path: expected string, got number"` |
 
-## Results and diffs — the diff is UI-only
+## Rejection is feedback, not a crash
 
-`execute` (`tools.py:197`) returns `(result, diff)` either way — an execution error is a
-terse result string, never an exception. Only the terse result reaches the session
-(`tool_result`) and the model's next request (`role: "tool"` message); echoing a whole
-diff back would double the turn. The diff is `difflib.unified_diff` of pre-write vs
-post-write content (`_unified`, `tools.py:251`; old side read before the write,
-`_read_or_empty` at `tools.py:243`; `None` when nothing changed), rendered tinted on the
-Ctrl+O card — `+green` / `−red` / `@@`+headers gray via `diff_markup`
-(`src/pebble/widgets.py:128`), every line through `plain()` first. It is never recorded
-in the session file: replayed cards rebuild from the recorded result text, so nothing
-would read a diff back.
+If the model calls an unknown tool, sends invalid JSON, or fails schema validation, Pebble **never crashes and never prints a `✗` transport error row**. Instead, the terse error string (for example, `edits[0].oldText: not found in src/app.py`) becomes the `tool_result` sent back to the model.
 
-`read` (`tools.py:222`) numbers lines and shows the first 2000 by default with
-`offset`/`limit` (`(N more lines)` note when truncated); `write` (`tools.py:268`) creates
-parent directories and overwrites; `edit` (`tools.py:282`) applies each `edits[]` pair
-and requires every `oldText` to match exactly one non-overlapping region.
+Because every `tool_call` entry is paired with a `tool_result`—even on failure—the session stays protocol-valid and the model immediately sees what went wrong and retries on the next leg.
 
-## `bash`
+## Filesystem tools and UI-only diffs
 
-`_bash` (`tools.py:351`) runs PowerShell on win32, `/bin/sh -c` elsewhere, with
-`start_new_session` on POSIX so the child gets its own process group. The default timeout
-is 120 s (the schema promises none, but a hung command would hang the agent loop).
+All relative paths passed to `read`, `write`, and `edit` resolve against the current working directory (`Path.cwd()`), so `/cd` and `/sessions` switches take effect immediately.
 
-- **Cap and spool.** `_cap` (`tools.py:312`) keeps output verbatim while it's within
-  200 lines (`BASH_INLINE_LINES`, `tools.py:308`) and ~32 KB (`BASH_INLINE_BYTES`,
-  `tools.py:309`); past that the result keeps only the last 200 lines — the tail, where
-  failures land — under a note naming the temp file that holds the full output and
-  telling the model to `read` it back with `offset`/`limit`. One verbose command must
-  not eat the context window. The byte cap counts chars, not UTF-8 bytes.
-- **Escape kills it.** The response's stop event rides into `execute`; `_bash` polls it
-  between 0.1 s `communicate(timeout=…)` calls and tree-kills the moment it's set —
-  `taskkill /F /T` on win32, `killpg` on POSIX (`_kill_tree`, `tools.py:336`) — within a
-  tick, not 120 s later. The cancelled worker discards the stopped result.
-  (`test_bash_dies_when_the_stop_event_is_set` pins the timing.)
+- **`read`:** Numbers lines starting at 1 (`1: ...`). When a file exceeds `offset + limit` (default 2,000 lines), Pebble appends `(N more lines)` so the model knows to paginate with `offset` and `limit`.
+- **`write`:** Reads any existing UTF-8 content beforehand, creates missing parent folders, writes the new content, and returns a terse summary (`wrote path (N lines)`).
+- **`edit`:** Loads the file and applies each `{oldText, newText}` replacement sequentially in memory. If *any* `oldText` matches zero locations or more than one location, Pebble aborts without modifying the file and tells the model which edit failed.
 
-## The system prompt names the real shell
+### Why diffs stay out of the model's context
 
-`SYSTEM_PROMPT` (`tools.py:32`) is built from the same `sys.platform` branch `_bash`
-uses — PowerShell cmdlets on win32, POSIX on `/bin/sh` — so a Unix model doesn't burn its
-first call on `Get-ChildItem`. `test_system_prompt_names_the_real_shell` pins it.
+Both `write` and `edit` return a pair `(result_text, diff)` computed with `difflib.unified_diff` (or `None` if content did not change):
 
-## Key references
+- **The model and session file** receive *only* `result_text` (`edited app.py (2 edits)`). Echoing an entire diff back into the next prompt leg would double token consumption right after the model already generated the new text.
+- **The transcript `ToolCall` card** displays `result_text` plus the syntax-tinted diff (`+` lines in green, `-` lines in red, `@@` and file headers in gray, all bracket-escaped with `plain()`). When you press `Ctrl+O`, you see the visual diff; when you restart Pebble later, replayed cards rebuild from the recorded `result_text` without diffs.
 
-- `SYSTEM_PROMPT` — `src/pebble/tools.py:32`; `TOOLS` — `tools.py:49`
-- `coerce` / `validate` / `execute` — `tools.py:116` / `tools.py:142` / `tools.py:197`
-- `_cap` / `_kill_tree` / `_bash` — `tools.py:312` / `tools.py:336` / `tools.py:351`
-- `_run_tool` (coerce → validate → execute) — `src/pebble/app.py:1046`
+## `bash`: platform shell, output capping, and tree-kill
 
-Pinning tests: `test_coerce_fixes_loose_model_output`, `test_validate_reports_terse_errors`,
-`test_execute_read_write_edit_bash`, `test_bash_caps_output_and_spools_the_full_text`,
-`test_bash_dies_when_the_stop_event_is_set`, `test_system_prompt_names_the_real_shell`,
-`test_toolcall_card_tints_the_diff`, `test_validation_failure_is_fed_back_not_executed`
-(all in `tests/test_app.py`).
+Pebble tailors `bash` execution and system instructions to your OS:
+
+- **Platform shell alignment:** On Windows (`win32`), `bash` runs `powershell -NoProfile -Command <command>`; on macOS and Linux, it runs `/bin/sh -c <command>` in its own process session (`start_new_session=True`). Pebble's system prompt uses the exact same OS check so the model uses `Get-ChildItem`/`Select-String` on Windows and `ls`/`grep`/`find` on POSIX from its very first command.
+- **120-second default timeout:** Even though the tool schema describes `timeout` as optional with no default, Pebble enforces a 120-second fallback timeout (unless the model specifies a custom `timeout`) so a forgotten interactive command cannot hang the agent loop forever.
+- **Output capping and spooling:** Verbose builds or test runs can easily blow past a context window. If combined `stdout` and `stderr` stay within **200 lines and 32,768 characters**, Pebble returns the output inline (or `(no output)` if empty). Past either threshold:
+  1. Pebble writes the *entire* output to a temporary log file (`pebble-bash-*.log` in the OS temp directory; OS temp cleanup manages its lifetime).
+  2. It keeps only the **last 200 lines**—sliced to the trailing 32,768 characters if a single line is huge—because test failures and stack traces usually land at the end.
+  3. It prepends a note naming the temp file path so the model can inspect earlier lines with `read` (`offset`/`limit`) if needed.
+- **Instant `Escape` cancellation:** While waiting for a command to finish, Pebble polls `proc.communicate(timeout=0.1)` in a loop and checks the response's stop event every tenth of a second. Pressing `Escape` immediately kills the **entire process tree** (`taskkill /F /T /PID` on Windows, `os.killpg(..., SIGKILL)` on POSIX), preventing background child processes from lingering or holding pipes open.
+
+## Related pages
+
+- [Agent Loop](agent-loop.md) — how tool calls trigger multiple streaming legs and live working-bar labels
+- [Engineering Pitfalls](../pitfalls.md) — why diffs stay UI-only and how `plain()` protects tool titles with `[` brackets
