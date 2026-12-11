@@ -1,165 +1,112 @@
-# What not — invariants and the bugs they prevent
+# Engineering Pitfalls
 
-`AGENTS.md` at the repo root is the authoritative invariant list ("Invariants — read
-before changing anything"). This page is the scar tissue: each rule quoted verbatim,
-the failure it caused, and the test that pins it. If you're about to change code, read
-this first — then read `AGENTS.md` itself, which wins wherever this page drifts.
+Building a responsive TUI on [Textual](https://github.com/Textualize/textual) while streaming SSE chunks and running OS subprocesses comes with non-obvious traps. Several subtle bugs in Pebble's past looked harmless in code review or even passed fast unit tests, only to break during live terminal sessions.
 
-## Markup: arbitrary text goes through `plain()`
+This guide explains what breaks, why it happens, and the rules Pebble follows to prevent each issue. For the compact rule checklist, see [AGENTS.md](../AGENTS.md).
 
-> "Textual parses ANY unescaped `[` as a tag start — rich's `escape()` only neutralizes
-> complete `[tag]` pairs, and a `[System.Environment]` cut in half by the `ToolCall`
-> title's 57-char limit once swallowed the title's `[dim]` and orphaned its `[/]`
-> (`MarkupError` killed the response worker mid-stream)."
+## 1. Unescaped `[` brackets in Textual markup
 
-Rule: every arbitrary string passes through `plain()` (`src/pebble/widgets.py:21`,
-escapes every bracket) before any markup string — footer cells, palette rows, tool
-titles, diff lines, error rows, notifications.
-Pinned by `test_plain_escapes_every_bracket_for_textual_markup` and
-`test_toolcall_title_survives_a_truncated_bracket_pair` (`tests/test_app.py:1181`, `:1148`).
+**What goes wrong:** Passing filenames, tool outputs, session titles, or error messages straight into a Textual widget string can crash the response worker mid-stream with a `MarkupError`, or silently corrupt styled text.
 
-## Workers: never `is_mounted` as a stop signal
+**Why it happens:** Textual parses *any* unescaped `[` as the start of a markup tag. Rich's built-in `escape()` only neutralizes complete `[tag]` pairs—if a string like `[System.Environment]` is truncated to `[System.Env` by a 57-character tool title limit, Rich leaves the opening `[` unescaped. When interpolated into `"[dim]...[/]"`, that orphan `[` swallows `[dim]` and leaves `[/]` unmatched.
 
-> "the flag lags the mount, so a worker's first tick can read a just-opened modal as
-> already gone — this hung `/models` live while every headless test passed. Use an
-> explicit dismissal flag; `test_gather_survives_the_mount_race` is the regression test."
+**How Pebble avoids it:** Every piece of arbitrary text—user prompts, spinner phrases, tool titles, diff lines, palette rows, session titles, and error strings—passes through `plain()` (which escapes every `[` as `\[`) before entering any markup string.
 
-`ModelsModal` uses `self._dismissed` (`src/pebble/screens.py:113`).
+## 2. Using `is_mounted` as a worker stop signal
 
-## `Collapsible` children: hold direct references
+**What goes wrong:** A modal's background worker exits immediately on its first tick during live interactive use, leaving `/models` stuck on `"gathering…"` even though headless tests pass.
 
-> "`CollapsibleTitle` is itself a `Static` subclass and first in the DOM, so
-> `query_one(Static)` returned it — reasoning streamed into the title and was wiped on
-> collapse, leaving every block's body empty. Hold a direct reference to any widget you
-> update (`ThinkingBlock._body`); `test_prompt_streams_reasoning_reply_and_usage`
-> asserts the rendered body, not just the attribute."
+**Why it happens:** Textual starts a modal's `on_mount` worker before the screen's `is_mounted` flag finishes flipping in all live scheduling timings. Checking `if not self.is_mounted: return` inside the gather loop can falsely read a brand-new modal as already closed.
 
-Same pattern in `ToolCall`, `WorkingLine`, `CompactionCard`, `Transcript`
-(`src/pebble/widgets.py`).
+**How Pebble avoids it:** Modals track an explicit `self._dismissed` boolean initialized to `False` and set to `True` in cancel and selection paths, rather than polling `is_mounted` to decide whether to abort.
 
-## Bindings dispatch to `action_<name>` methods
+## 3. Querying `Static` inside a `Collapsible`
 
-> "a binding dispatches to the method named `action_<name>` — a plain method of the same
-> name silently never runs."
+**What goes wrong:** Streaming reasoning updates appear briefly in the header of a thinking block and then disappear as soon as the block collapses, leaving an empty body.
 
-And **Shift+Tab stays deliberately dead**: Textual's `Screen` binds it to
-`focus_previous`, so deleting the old cycle binding alone would hand the key to that
-default and pull focus off the editor into the transcript. The no-op binding on
-`PromptInput` (`src/pebble/widgets.py:251-256`) exists to swallow it.
-Pinned by `test_shift_tab_is_a_noop_after_a_model_pick` (`tests/test_app.py:774`).
+**Why it happens:** Textual's `Collapsible` renders its header with `CollapsibleTitle`, which is itself a `Static` subclass and comes *first* in DOM order. Calling `query_one(Static)` inside a `Collapsible` returns the title bar rather than the content widget inside it.
 
-## Modal Escape: the app-level `escape` binding stays non-priority
+**How Pebble avoids it:** Composite widgets (`ThinkingBlock`, `ToolCall`, `WorkingLine`, `CompactionCard`, `Transcript`) store direct Python references to the child widgets they update instead of re-querying by generic widget type.
 
-> "the app-level `escape` binding must stay **non-priority** — app priority bindings run
-> before screen bindings and would swallow the modals' Escape-to-close."
+## 4. Naming helpers after Textual internals
 
-`PebbleApp.BINDINGS` keeps `escape` non-priority (`src/pebble/app.py:145-152`); the
-modal screens bind their own Escape (`src/pebble/screens.py`).
+**What goes wrong:** Opening `/models` crashes inside Textual's compositor with a cryptic error like `visual=None` pointing at the rendering pipeline rather than your code.
 
-## A modal menu must fit its own children
+**Why it happens:** Textual's `Widget` and `Screen` classes reserve private method names such as `_render()` for the rendering pipeline. Defining a helper with the same name silently overrides Textual's internal hook.
 
-> "`#menu`'s `max-height` covers its real content — border 2 + padding 2 + label+margin
-> 2 + the **3-row** bordered search `Input` (+margin) 4 + the 8-row list = 18. At 16 the
-> menu clamped: the list's layout budget shrank while its painted region spilled over the
-> menu's padding and border, so the scroll-follow window counted rows the user couldn't
-> cleanly see — the highlight looked one row short of the window."
+**How Pebble avoids it:** Modal list rebuilders use collision-free names (such as `_refresh_options`) and never shadow Textual lifecycle or rendering methods.
 
-`max-height: 18` in `src/pebble/styles.tcss:122`. When a picker's window math
-misbehaves, measure the painted regions first — CSS overflow beats compositor theories.
-Pinned by `test_the_modal_fits_its_own_list` (`tests/test_app.py:686`).
+## 5. Missing `action_` prefixes and accidental `Shift+Tab` focus hops
 
-## The palette owns ↑/↓/Tab while it is open
+**What goes wrong:** A key binding is declared in `BINDINGS`, yet pressing the key silently does nothing—or pressing `Shift+Tab` unexpectedly jumps keyboard focus out of the prompt editor into the transcript.
 
-> "they are priority bindings on `PromptInput`; the palette visible → move its highlight
-> (wrapping) / complete the editor with the selected command and put the cursor at the
-> end (`_set_prompt`, so arguments append instead of prepending; `load_text` fires
-> `Changed`, so the palette re-renders around the exact match); `Enter` executes the
-> highlighted suggestion (or pre-fills `"/cd "` when `/cd` is selected from a prefix,
-> keeping bare `"/cd"` + `Enter` as the usage check), clicking a row selects via
-> `OptionSelected` without stealing focus (`can_focus = False`), `#palette` auto-sizes
-> (`height: auto; max-height: 50%`), every row escapes command and description with
-> `plain()`, and `(no match)` is disabled; palette closed → keys delegate to `TextArea`'s
-> own cursor actions, so the editor never loses its keys."
+**Why it happens:** Textual dispatches a `Binding("key", "foo", ...)` to `action_foo()`, not `foo()`. Separately, Textual's base `Screen` binds `Shift+Tab` to `focus_previous` by default; removing an old `Shift+Tab` feature binding without replacing it hands the key back to the screen.
 
-Pinned by `test_palette_arrows_and_tab_complete`,
-`test_palette_click_selects_without_stealing_focus` (`tests/test_app.py:2019`, `:2129`).
-The same `can_focus = False` trick keeps a non-picking click in the `/models` /
-`/sessions` lists from stealing the arrows from the search Input — pinned by
-`test_a_click_that_picks_nothing_keeps_the_arrows_on_the_search` (`tests/test_app.py:656`).
+**How Pebble avoids it:** Every binding maps to an `action_*` method, and the prompt editor explicitly keeps `Shift+Tab` bound as a priority no-op so focus remains locked on the input box.
 
-## Verbatim deltas
+## 6. App-level `Escape` stealing modal dismissal
 
-> "stream chunks go into `Markdown.append` / `ThinkingBlock.append` exactly as the API
-> sent them, never re-split — `Markdown.append` concatenates raw, so reshaping chunks is
-> how words once glued together at seams ("reproduceit")."
+**What goes wrong:** Pressing `Escape` inside `/models`, `/connect`, `/sessions`, or `/context` aborts a background stream or clears the prompt behind the dialog instead of closing the modal.
 
-> "streamed `delta.tool_calls` fragments concatenate raw (same rule as content deltas —
-> reshaping is how words once glued at seams) and calls are emitted complete after the
-> stream"
+**Why it happens:** In Textual, `priority=True` bindings on the `App` execute *before* bindings on the active `ModalScreen`.
 
-`src/pebble/chat.py:80-96`; pinned by
-`test_stream_chat_accumulates_tool_call_fragments_per_index` and
-`test_prompt_streams_reasoning_reply_and_usage` (`tests/test_app.py:3005`, `:86`).
+**How Pebble avoids it:** Global shortcuts like `Ctrl+Q`, `Ctrl+O`, and `Ctrl+T` are marked `priority=True`, while `Escape` on `PebbleApp` deliberately stays **non-priority** so open modal screens always catch `Escape` first.
 
-## Tool diffs are for the human, not the model
+## 7. Modal height budgets and CSS overflow
 
-> "`execute` returns `(result, diff)` and only the terse result reaches the session and
-> the `tool` role — echoing a diff back would double the turn (a whole new file's
-> content, again)."
+**What goes wrong:** In `/models` or `/sessions`, arrowing down a long list causes the highlight to lag one row short of the visible window, or wrapping around the bottom fails to scroll cleanly.
 
-> "It is never recorded in the session file: replayed cards rebuild from the recorded
-> result text, so nothing would read it back."
+**Why it happens:** If a modal container's `max-height` is smaller than the actual height of its children (border + padding + label + 3-row bordered search `Input` + 8-row `OptionList`), Textual shrinks the list's layout budget while still painting rows over the modal's bottom border. The scroll-follow calculation then uses the wrong viewport height.
 
-`src/pebble/tools.py:197`; pinned by `test_toolcall_card_tints_the_diff`
-(`tests/test_app.py:1162`).
+**How Pebble avoids it:** `#menu` sets `max-height: 18` to cover the exact sum of its children (2 border + 2 padding + 2 label + 4 bordered search input + 8 list rows = 18). Whenever scroll-follow behavior in a picker looks off, check the actual painted child heights before blaming Textual's compositor.
 
-## Escape kills the running command
+## 8. `Horizontal` layout traps and docked leaf alignment
 
-> "`execute` takes the response's stop event and `_bash` polls it between 0.1 s
-> `communicate(timeout=…)` calls, tree-killing the moment it's set — `taskkill /F /T` on
-> win32, `killpg` against the child's own session on POSIX (hence `start_new_session` in
-> the `Popen`). The cancelled worker discards the stopped result; the point is the
-> subprocess dies in a tick, not 120 s later."
+**What goes wrong:** A child inside a `Horizontal` bar (like the working phrase next to the spinning diamond, or cells in the footer) is pushed invisibly off-screen even though its text attribute contains the right string. Or a docked button ignores `align: right bottom` and sticks to the left edge (`x = 0`).
 
-`src/pebble/tools.py:336`, `:351`; pinned by `test_bash_dies_when_the_stop_event_is_set`
-(`tests/test_app.py:1029`).
+**Why it happens:** Textual's default widget width fills its container, so an unsized first child in a `Horizontal` consumes 100% of the width and pushes siblings out of view. Similarly, Textual's `dock` layout ignores `align` on a leaf widget.
 
-## Never name a widget/screen method after a Textual internal
+**How Pebble avoids it:**
+- Every child of a `Horizontal` gets an explicit width (`width: 1` for the diamond, `width: auto` for its label and the footer's right-side cells, `width: 1fr` for the expanding left stats cell).
+- Right-aligned docked elements (such as the **Jump to Bottom** button) sit inside a full-width docked wrapper container (`width: 1fr`, `align: right bottom`).
+- UI layout tests verify rendered coordinates and widths, not just stored text.
 
-> "the compositor calls `Widget._render()` itself — a filter helper by that name on
-> `ModelsModal` made every `/models` open die with `visual=None`, and the crash pointed
-> at the wrong place (the render pipeline, not the helper)."
+## 9. Focus traps in palettes and pickers
 
-Hence `_refresh_options` (`src/pebble/screens.py:165`, same in `SessionsModal`).
-Pinned by `test_models_search_filters_as_you_type` (`tests/test_app.py:2833`).
+**What goes wrong:** Clicking a folder heading in `/sessions`, clicking an error row in `/models`, or clicking an item in the `/` palette steals focus away from the text input, breaking type-to-filter and custom arrow-key wrapping.
 
-## Layout: `Horizontal` children need explicit widths; pin rendered regions
+**Why it happens:** Clicking a focusable `OptionList` shifts focus onto it, handing `↑`/`↓` to Textual's default `OptionList` bindings rather than the modal's or editor's custom arrow handlers.
 
-> "Textual's base widget fills the container, so the first child pushes the rest
-> off-screen — the old `ThinkingLine`'s `LoadingIndicator` (`width: 100%`) silently hid
-> its "thinking…" label, and the working bar's diamond did the same to its phrase while
-> every stored-content assert stayed green. `#working .diamond` is `width: 1`, its label
-> `width: auto` (`#status` pins its cells the same way); and pin the RENDERED region,
-> never just the stored content — the working-bar test asserts the label sits beside the
-> diamond, sized to its phrase."
+**How Pebble avoids it:** Both the `#palette` overlay and the `OptionList` inside `/models` and `/sessions` set `can_focus = False`. Mouse clicks still select valid rows, while typing and arrow keys stay anchored on the prompt editor or modal search input.
 
-`src/pebble/styles.tcss:50`, `:56`; pinned by
-`test_working_bar_shows_a_phrase_and_hides_when_done` (`tests/test_app.py:226`).
+## 10. Reshaping streamed deltas
 
-## The working bar's hide-only-if-its-own-stop rule
+**What goes wrong:** Words in streamed Markdown replies glue together at chunk boundaries (e.g., `"reproduceit"`), or JSON tool arguments become malformed.
 
-> "`_respond`'s `finally` hides it **only when its stop event is still `self._stop`** —
-> a replaced response's cancelled worker must not hide its successor's bar."
+**Why it happens:** Textual's `Markdown.append` concatenates chunks verbatim without inserting spaces. Stripping, trimming, or re-splitting incoming SSE tokens destroys spacing at chunk seams.
 
-`_finish_worker` (`src/pebble/app.py:890`); pinned by
-`test_tool_calls_execute_and_feed_back` and `test_footer_updates_between_agent_legs`
-(`tests/test_app.py:1191`, `:1965`).
+**How Pebble avoids it:** Every incoming `content`, `reasoning`, and `tool_calls[].function.arguments` delta is passed through raw and unmodified until the stream finishes.
 
-## More invariants live in `AGENTS.md`
+## 11. Sending tool diffs to the model or session file
 
-Coercion-before-validation (rejection is feedback), compaction all-or-nothing and the
-protocol-safe boundary, the context assembled per request, `/cd` moving the work and
-the record, the last-model pick outliving the process, the transcript follow /
-Jump-to-Bottom behavior, select-to-copy, the top-docked toast rack, and the version-bump
-rule — all quoted with their rationales in `AGENTS.md` → "Invariants". Where this page
-and `AGENTS.md` ever differ, `AGENTS.md` wins and this page gets fixed.
+**What goes wrong:** Repeating a full unified diff back to the LLM on every `write` or `edit` wastes huge amounts of context tokens (often doubling the entire file content in the prompt).
+
+**Why it happens:** `write` and `edit` produce diffs so humans can review changes in the transcript. Neither the model (which already sent the new content) nor the session context builder needs that diff.
+
+**How Pebble avoids it:** Tool execution returns `(result, diff)`. Only the terse confirmation (`wrote path (N lines)`) goes into the session JSONL and the model's `tool` message, while the tinted diff lives purely in the live `ToolCall` widget.
+
+## 12. Worker teardown hiding a newer response's working bar
+
+**What goes wrong:** Sending a new prompt while a previous one is still winding down cancels the old worker—and the old worker's cleanup hides the working bar even though the new response just started.
+
+**Why it happens:** An exclusive worker's `finally` block runs asynchronously as it unwinds, which can overlap with the startup of its replacement worker.
+
+**How Pebble avoids it:** Each streaming worker holds a unique `threading.Event` token for its own `stop` signal. During teardown, a worker hides the working bar *only* if its `stop` event is still the app's active `self._stop`.
+
+## 13. Hanging `bash` processes after `Escape`
+
+**What goes wrong:** Pressing `Escape` cancels the Python worker, yet a long-running command like `sleep 60` or a test suite spawned via `sh -c` keeps running in the background for the full 120-second timeout.
+
+**Why it happens:** Blocking on `proc.communicate()` ignores Python-side flags until the subprocess exits, and killing only the parent shell leaves grandchildren alive holding stdout/stderr open.
+
+**How Pebble avoids it:** The tool executor passes the response's `stop` event into `bash`, which polls `proc.communicate(timeout=0.1)` in a loop. As soon as `stop` is set, Pebble immediately kills the entire process tree (`taskkill /F /T` on Windows, `killpg` on POSIX) so cancellation finishes within a tenth of a second.

@@ -1,79 +1,84 @@
-# Mechanics — skills
+# Mechanics — Skills
 
-Skills are Anthropic-style folders under `~/.pebble/skills/` — a `SKILL.md` with
-frontmatter, plus optional `scripts/` / `references/` / `assets/` — loaded once at
-startup in `src/pebble/skills.py`. Each becomes a `/skill:<folder>` command in the
-palette, and the system prompt lists only title / description / path so the model can
-load one itself by reading the file (progressive disclosure).
+Skills let you package reusable domain workflows, checklists, or scripts as folders under `~/.pebble/skills/`, following Anthropic's `SKILL.md` convention. Pebble makes skills lightweight in two ways: the model sees only a compact index in the system prompt so it can read a skill on demand, or you can pull a skill directly into a prompt with `/skill:<name>`.
+
+## Folder layout and `SKILL.md` format
+
+Each skill lives in its own subdirectory inside `~/.pebble/skills/` (created automatically on first launch):
 
 ```
-boot → load_skills scans ~/.pebble/skills/*/SKILL.md (broken folders skipped, never a boot crash)
-system prompt → skills_prompt: title · description · path only
-prompt names /skill:<name> (mid-text · command-with-args · bare)
-→ user text appended first → each skill's content appended as a skill entry → one response
+~/.pebble/skills/
+└── code-review/
+    ├── SKILL.md           ◀── required: --- frontmatter + instructions
+    ├── scripts/           ◀── optional helpers referenced by SKILL.md
+    ├── references/        ◀── optional docs the model can read
+    └── assets/            ◀── optional templates or data files
 ```
 
-## On-disk format
+Here is a complete example `SKILL.md`:
 
-`~/.pebble/skills/<folder>/SKILL.md`: a `---`-delimited frontmatter header with
-`name` / `description` (`key: value` pairs, wrapped values joined, quoted values
-unquoted — `_frontmatter`, `src/pebble/skills.py:46`; not a full YAML parser), and the
-file body is the instructions. Optional `scripts/` `references/` `assets/` folders ride
-along — the model reads into them with the plain `read` tool. The `skills/` folder
-itself is created at startup (`ensure_user_dir`, `src/pebble/connections.py:46`), an
-empty discoverable place to drop skills into.
+```markdown
+---
+name: "Code Review"
+description: Thorough diff review focusing on correctness,
+  edge cases, and missing tests
+---
 
-## Loading
+# Code Review Checklist
 
-`load_skills` (`skills.py:19`) runs at boot only — no hot reload; add a skill mid-session
-and restart to pick it up. The folder name drives the `/skill:` command and must match
-`[\w-]+` (a space would break the palette and the token); a folder without a
-`SKILL.md`, an unreadable or corrupt file is skipped — never a boot crash. Each skill is
-data: `{name, title, description, path (absolute — survives /cd), content}`.
+1. Run `git diff` to inspect all staged and unstaged changes.
+2. Check error handling and boundary conditions...
+```
 
-## Progressive disclosure
+### Discovery and parsing rules
 
-`skills_prompt` (`skills.py:70`) renders the system prompt's skills section as one line
-per skill — `- title: description (path)` — nothing more. The model decides from those
-and loads the `SKILL.md` itself when a task matches. With no skills the section is empty
-and behavior is unchanged.
+- **Startup-only scan:** Pebble reads `~/.pebble/skills/*/SKILL.md` once during startup (`on_mount`). If you add or edit a skill mid-session, restart Pebble to pick up the changes.
+- **Folder naming:** The **directory name** (for example, `code-review`) drives the `/skill:code-review` command name and must match `[\w-]+` (letters, digits, underscores, or hyphens—no spaces).
+- **Frontmatter parser:** Pebble parses `---`-delimited `key: value` headers, strips matching single or double quotes, and joins indented continuation lines (so multi-line descriptions collapse cleanly). It is a minimal header parser rather than full YAML.
+- **Resilient skipping:** Folders without a `SKILL.md`, folder names with spaces or special characters, or unreadable/non-UTF-8 files are quietly skipped so a broken skill never blocks startup.
 
-## Prompt forms
+## Progressive disclosure via the system prompt
 
-A prompt naming a skill — `SKILL_TOKEN` = `/skill:([\w-]+)`, `skills.py:16` — comes in
-three forms, all handled the same way (`submit_prompt`, `src/pebble/app.py:403`, and
-`_run_skill_command`, `app.py:727`):
+When skills are loaded, Pebble adds a short index section to the system prompt listing **only** each skill's title, description, and absolute file path:
 
-- **mid-text** — `I want /skill:pancakes make pancakes`: the findall on the whole prompt
-  catches it;
-- **command with args** — `/skill:pancakes make pancakes`: the args echo like any prompt;
-- **bare** — `/skill:pancakes` loads the skill alone.
+```text
+Skills available — when a task matches one, load it by reading its SKILL.md and follow its instructions:
+- Code Review: Thorough diff review focusing on correctness, edge cases, and missing tests (/home/alice/.pebble/skills/code-review/SKILL.md)
+```
 
-In every case the user's text is appended first as a `user` entry, then each named
-skill's full content is appended as a `skill` entry at the leaf (`_invoke_skills`,
-`app.py:745`, echoed as a collapsed `ToolCall` row), then one response starts. An
-unknown skill toasts `no skill: <name>` and appends nothing.
+- **Why paths only?** Full skill manuals and helper scripts would bloat every single turn even when unused. Instead, the model decides when a task matches a description and uses the `read` tool on demand—and keeps reading into `scripts/` or `references/` as `SKILL.md` instructs.
+- **Why absolute paths?** Resolved absolute paths continue working even if you run `/cd` to move into another project directory mid-session.
+- **Zero overhead when empty:** If no skills exist in `~/.pebble/skills/`, Pebble omits the skills section entirely.
 
-## Record semantics
+## Invoking `/skill:<name>` explicitly
 
-`skill` entries map to user-role messages in `session_context`
-(`src/pebble/session.py:186`) — a tool-role one would have no assistant `tool_call` to
-answer, and servers reject that. They skip the resume replay (reasoning does too; only
-tool history replays, from its own `tool_call`/`tool_result` entries) and never reach
-the system prompt beyond the index line.
+Every loaded skill registers a `/skill:<folder>` entry in the `/` command palette alongside its description. You can reference a skill in three ways:
 
-## Palette
+| Form | Example | What happens |
+|---|---|---|
+| **Command with arguments** | `/skill:code-review check auth.py` | Appends `check auth.py` as your user prompt, loads `code-review`, and starts one response |
+| **Bare command** | `/skill:code-review` | Loads `code-review` with no extra user text and starts one response |
+| **Mid-text token** | `Please /skill:code-review this PR` | Appends the full prompt as your user turn, loads every unique `/skill:<name>` token found in it, and starts one response |
 
-Each skill merges into the command list as `/skill:<folder>` with its description as the
-row help (`on_mount`, `app.py:190`), so it lists and completes like any other command.
+When you invoke a skill:
+1. If you provided prompt text, Pebble echoes it as a `UserMessage` and appends a `user` entry first.
+2. Each named skill appends a `skill` entry at the session leaf and echoes as a collapsed card (`skill:<name>  (0.0s)`), expandable with `Ctrl+O`.
+3. Pebble then triggers **one** agent response with the newly appended context.
 
-## Key references
+If you name an unknown skill (such as `/skill:missing`), Pebble shows a `"no skill: missing"` error toast and appends nothing for that token—avoiding an empty turn if there was no accompanying prompt text.
 
-- `SKILL_TOKEN` — `src/pebble/skills.py:16`; `load_skills` — `skills.py:19`; `_frontmatter` — `skills.py:46`
-- `skills_prompt` — `skills.py:70`
-- `_invoke_skills` / `_run_skill_command` — `src/pebble/app.py:745` / `727`
+## How skills live in the session record
 
-Pinning tests: `test_load_skills_reads_the_frontmatter_and_skips_broken_folders`,
-`test_skill_entries_map_to_user_messages`, `test_skills_list_in_the_system_prompt`,
-`test_skill_tokens_load_and_stream`, `test_palette_lists_and_completes_skill_commands`
-(all in `tests/test_app.py`).
+Inside `session_context()`, `skill` entries map to `role: "user"` messages prefixed with `[skill: <name>]`:
+
+```json
+{"role": "user", "content": "[skill: code-review]\n---\nname: ..."}
+```
+
+They map to the `user` role rather than the `tool` role because OpenAI-compatible APIs reject `tool` messages that do not follow a matching assistant `tool_call`. On session restart, `skill` entries stay in the file and remain part of the model's context, though Pebble does not clutter the replayed visual transcript with past skill cards.
+
+## Related pages
+
+- [Palette & Input](palette-and-input.md) — how `/skill:` entries appear and filter in the command palette
+- [Sessions](sessions.md) — how `skill` entries participate in context assembly and replay
+- [Design Decisions](../decisions.md) — why skills load only at startup and use a minimal frontmatter parser

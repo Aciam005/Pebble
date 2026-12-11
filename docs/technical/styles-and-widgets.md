@@ -1,68 +1,56 @@
-# Technical — styles and widgets
+# Technical — Styles and Widgets
 
-All visuals in `src/pebble/styles.tcss` (180 lines); the widgets in
-`src/pebble/widgets.py` (283 lines). High-level behavior of each widget lives in the
-matching `../mechanics/` page.
+Pebble's visual presentation splits cleanly between `src/pebble/styles.tcss` (theme colors, spacing, borders, and layout constraints) and `src/pebble/widgets.py` (custom transcript, editor, and telemetry widgets).
 
-## `styles.tcss` tour
+## Visual palette and thinking indicators
 
-- **Palette**: dark background `#0e1116` (`Screen`), panels `#151a21`, borders
-  `#2a303b`, accents `#9ecbff` (blue), `#d29a3a` (amber), `#f26d6d` (red).
-- **Editor border = thinking level**: `#prompt` border `#4a4e58`, plus `.think-1`
-  amber / `.think-2` hot (`styles.tcss:140-152`; classes set by `apply_thinking_level`,
-  `src/pebble/app.py:1222`).
-- **Working bar**: `#working` one row, hidden by default; `#working .diamond`
-  `width: 1` (line 50) and its label `width: auto` (line 56) — children of a
-  `Horizontal` need explicit widths or the base widget fills the container and pushes
-  the sibling off-screen.
-- **Toast rack docks top**: Textual's default docks bottom over the editor; one rule
-  re-docks it — `ToastRack { dock: top; align: right top; … }` (lines 175-179), so
-  every notification lands top-right.
-- **`#jump-dock`**: the Jump to Bottom button rides a full-width docked wrapper
-  (`dock: bottom; align: right bottom; width: 1fr`, lines 16-21) because dock
-  placement ignores `align` on a leaf — a docked leaf always lands at x=0.
-- **`#menu` `max-height: 18`** (line 122): border 2 + padding 2 + label+margin 2 +
-  the 3-row bordered search `Input` (+margin) 4 + the 8-row list (`#menu OptionList
-  { height: 8 }`) = 18. At 16 the clamped list painted over the menu's border and the
-  scroll-follow window fell one row short of the visible rows.
-- **`#palette`**: `height: auto; max-height: 50%` (lines 105-106), `can_focus = False`,
-  rows escaped via `plain()`, `(no match)` disabled.
-- **`.compaction`**: `height: auto` (line 93) — `Vertical`'s default `1fr` collapses to
-  one row in a full `#transcript` and clips the Markdown brief.
+Pebble uses a dark Pi-inspired color scheme anchored on `#0e1116` (`Screen`) and `#151a21` (panels, status bar, code outputs, and modal overlays), with `#2a303b` borders and three semantic accent colors: `#9ecbff` (blue), `#d29a3a` (amber), and `#f26d6d` (red).
 
-## Widget inventory (`src/pebble/widgets.py`)
+The prompt editor (`#prompt`) visually reflects the active thinking level via its tall border:
 
-| widget | line | role | invariant |
+| Effort tier | Applied CSS class | Border color | Mapped thinking levels |
 |---|---|---|---|
-| `plain()` | 21 | markup escape — every bracket escaped | arbitrary text always passes through it first |
-| `Transcript` | 30 | the scrolling feed | `follow` recomputed from scroll position on every scroll (`watch_scroll_y`, `:49`); Jump to Bottom docked bottom-right; `jump_to_end` (`:56`) resumes following; `_reset_transcript` filters the `#jump-dock` out when clearing |
-| `Banner` | 69 | startup header | renders `__version__` from `src/pebble/__init__.py:3` |
-| `UserMessage` | 80 | echoed prompt | text through `plain()` |
-| `WorkingLine` | 87 | the `◆ phrase` bar | one persistent widget owned by the current response; holds `_diamond`/`_label` directly; interval ticks but skips re-rendering while hidden |
-| `ThinkingBlock` | 113 | reasoning, collapsed by default | holds `_body` directly — `query_one(Static)` inside a `Collapsible` matches the title first (see [../pitfalls.md](../pitfalls.md)); Ctrl+T toggles all |
-| `diff_markup` | 128 | tints a unified diff | `+` green / `−` red / `@@`+headers gray, every line through `plain()` |
-| `ToolCall` | 146 | a tool call + output card, collapsed | Ctrl+O toggles all; title is the tool + args truncated at 57 chars + `(Xs)`; edit/write diffs tinted via `diff_markup`, UI-only |
-| `CompactionCard` | 166 | `/compact`'s marker | `VerticalGroup`, `height: auto`; harness header above a `Markdown` brief |
-| `CONTEXT_LIMIT` / `context_bar` | 180 / 183 | the footer gauge | 500k peg only when the provider exposes no limit; blue < 50% / amber < 80% / red past; `—` when no request served yet |
-| `StatusBar` | 201 | the footer | `render_stats` (`:210`); stats left, gauge + cwd right; session cell through `plain()`; cost `—` when unpriced |
-| `PromptInput` | 238 | the editor (`TextArea`) | priority bindings own ↑/↓/Tab while the palette is open; Shift+Tab is a deliberate no-op; `get_line` (`:259`) tints `@` mentions `bold cyan` (`MENTION`, `:17`) — render-only, the session records plain text |
-| `THINKING_LEVELS` | 15 | `("none", "medium", "high")` | generic fallback when a model's levels are unknown |
+| Off / Low / Unset | `think-0` (base style) | `#4a4e58` (neutral gray) | `None`, `False` (`off`), `"none"`, `"low"` |
+| Medium | `think-1` | `#d29a3a` (amber) | `"medium"` |
+| High / Custom | `think-2` | `#ff6b4a` (coral) | `True` (`on`), `"high"`, and any other non-empty level |
 
-## Rules that bite
+## Load-bearing Textual CSS patterns
 
-- Children of a `Horizontal` need explicit widths (the base widget fills the
-  container) — see the working bar and `#status .ctx`/`.cwd` (`width: auto`, lines
-  164-168).
-- Dock placement ignores `align` on a leaf — use a full-width docked wrapper
-  (`#jump-dock`).
-- Pin the **rendered region**, never just the stored content, when a layout is at
-  stake.
-- Never name a widget/screen method after a Textual internal (`_render`) — the
-  compositor calls it (see [../pitfalls.md](../pitfalls.md)).
+Several rules in `src/pebble/styles.tcss` exist specifically to prevent subtle Textual layout bugs:
 
-Pinning tests: `test_working_bar_shows_a_phrase_and_hides_when_done`,
-`test_transcript_follows_and_jump_button`, `test_banner_shows_the_package_version`,
-`test_toolcall_card_tints_the_diff`, `test_toolcall_title_survives_a_truncated_bracket_pair`,
-`test_plain_escapes_every_bracket_for_textual_markup`, `test_palette_auto_sizes_and_escapes_markup_across_viewports`,
-`test_the_modal_fits_its_own_list`, `test_toasts_land_top_right`,
-`test_context_bar_fills_and_warns_by_load` (all in `tests/test_app.py`).
+### 1. Explicit child widths inside `Horizontal` containers
+In Textual, an unsized child inside a `Horizontal` container expands to consume the full width and pushes sibling widgets off-screen:
+- **`#working`:** `.diamond` sets `width: 1`, and `.dim-italic` sets `width: auto` with `margin-left: 1`.
+- **`#status`:** `.stats` uses `width: 1fr` to fill remaining space on the left, while `.ctx` and `.cwd` use `width: auto` so the context gauge and working directory stay pinned to the right.
+
+### 2. Full-width docked wrapper for right alignment (`#jump-dock`)
+Textual's `dock` layout ignores `align` on a leaf widget, anchoring docked leaves to `x = 0`. To right-align the **Jump to Bottom** button at the bottom of `#transcript`, `#jump` sits inside `#jump-dock` (`dock: bottom; width: 1fr; height: auto; align: right bottom`), which spans the full width and right-aligns its child.
+
+### 3. Exact modal height budget (`#menu`)
+Modal pickers (`/models`, `/sessions`) hold a 2-row tall border, 2 rows of vertical padding, a 1-row label with 1-row bottom margin (2 rows), a 3-row bordered search `Input` with 1-row bottom margin (4 rows), and an 8-row `OptionList` (`height: 8`), totaling **18 rows**. Setting `#menu { max-height: 18; }` guarantees the `OptionList`'s layout height matches its painted region—preventing overflow that previously caused `scroll_to_highlight()` to lag one row short of the visible window.
+
+### 4. `height: auto` for `CompactionCard` (`.compaction`)
+Because Textual's `Vertical` container defaults to `height: 1fr`, a card built on `Vertical` collapses to a single clipped row once `#transcript` overflows and begins scrolling. `CompactionCard` subclasses `VerticalGroup` and sets `.compaction { height: auto; margin: 1 0; }` (and resets inner `Markdown` margins to `0`) so the header and full brief always size naturally.
+
+### 5. Top-docked notifications (`ToastRack`) and auto-sized `#palette`
+- `ToastRack` is re-docked to `dock: top; align: right top;` so clipboard and status notifications appear in the top-right corner rather than covering the prompt editor at the bottom.
+- `#palette` uses `height: auto; max-height: 50%;` so short command or `@` lists hug the editor without wasting half the screen, while long lists scroll cleanly.
+
+## Custom widget catalog (`src/pebble/widgets.py`)
+
+### Safety and text helpers
+- **`plain(text)`:** Escapes every `[` as `\[` so arbitrary text—file paths, session labels, diffs, error strings, spinner phrases—can never accidentally open a Textual markup tag (even when truncated mid-bracket, where Rich's `escape()` misses unclosed pairs).
+- **`diff_markup(diff)`:** Runs every line of a unified diff through `plain()`, then tints `---`/`+++`/`@@` headers gray (`#8b93a1`), `+` additions green (`#7ee787`), and `-` deletions red (`#f26d6d`).
+
+### Transcript widgets
+- **`Transcript` (`VerticalScroll`):** Holds the conversation feed and `#jump-dock`. Overrides `watch_scroll_y` to recompute `follow` from `is_vertical_scroll_end` on every scroll event and toggle `#jump-dock` visibility; `jump_to_end()` scrolls immediately and re-enables following.
+- **`Banner`:** Displays the `Pebble v<__version__> — Agent-067` header and startup hint.
+- **`UserMessage`:** Renders echoed prompts with a bold cyan `❯` prefix and `plain()`-escaped text.
+- **`ThinkingBlock` (`Collapsible`):** Starts collapsed (toggled globally with `Ctrl+T`, expanded while actively streaming). Stores a direct reference to its inner `Static` body because `query_one(Static)` on a `Collapsible` matches `CollapsibleTitle` first.
+- **`ToolCall` (`Collapsible`):** Starts collapsed (toggled globally with `Ctrl+O`). Formats its title with `plain(tool)`, arguments truncated to 60 characters (`57 + "…"`), and `(X.Xs)` duration; displays `plain(output)` plus optional `diff_markup(diff)`. Holds a direct reference to its body widget.
+- **`CompactionCard` (`VerticalGroup`):** Renders the harness header (`⧗ compacted N turns — X tok in → Y tok out`) above a `Markdown` brief.
+
+### Dock and footer widgets
+- **`WorkingLine` (`Horizontal`):** Cycles `FRAMES = "◇◈◆◈"` every 120ms while visible (skipping updates when hidden), displaying `plain()`-escaped spinner phrases or live `<tool> · <detail>` labels.
+- **`context_bar(used, limit)` & `StatusBar` (`Horizontal`):** Builds the 10-block context gauge (`500_000` fallback `CONTEXT_LIMIT`, `—` before first request, blue `< 50%`, amber `< 80%`, red `≥ 80%`) and formats the left telemetry cells, context gauge, and right-aligned working directory.
+- **`PromptInput` (`TextArea`):** Intercepts `Enter` (submit), `Shift+Enter` (newline), priority `↑`/`↓`/`Tab` (routed to palette → history → normal cursor), and priority `Shift+Tab` (intentional no-op so `Screen`'s `focus_previous` never steals focus). Overrides `get_line()` to tint `@[\w./-]+` mentions in `bold cyan` for display only, leaving stored text plain.
