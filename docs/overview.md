@@ -1,6 +1,6 @@
 # Overview
 
-Pebble is a Pi-inspired coding agent terminal UI built on [Textual](https://github.com/Textualize/textual). You configure one or more OpenAI-compatible endpoints (including local or cloud Ollama), type prompts in a multiline editor, and watch Pebble stream the model's reasoning and Markdown answer while running real file and shell tools (`read`, `write`, `edit`, `bash`) in your working directory.
+Pebble is a terminal coding agent built with [Textual](https://github.com/Textualize/textual). You configure one or more OpenAI-compatible endpoints (including local or cloud Ollama), type prompts in a multiline editor, and watch Pebble stream the model's reasoning and Markdown answer while running real file and shell tools (`read`, `write`, `edit`, `bash`) in your working directory.
 
 Every conversation is recorded in an append-only session file under your global `~/.pebble/` home. When you close Pebble and launch it again in the same project, it picks up your last session, model, token counters, and tool history right where you left off.
 

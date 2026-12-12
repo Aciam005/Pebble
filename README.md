@@ -1,163 +1,154 @@
+<div align="center">
+
+<img src="mascot.png" alt="Pebble mascot — Agent-067" width="180" />
+
 # Pebble
 
-<img src="https://github.com/Aciam005/Pebble/blob/main/mascot.png" alt="Agent-067" style="width:30%; height:auto;">
+**A terminal coding agent built with Textual.**
 
-Agent-067
+[Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [Commands](#commands) · [Keybindings](#keybindings) · [Documentation](#documentation)
 
-Pebble is becoming an **actual coding agent TUI**, built with [Textual](https://github.com/Textualize/textual).
-Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections through
-provider profiles (a custom endpoint, or [Ollama](https://docs.ollama.com/api/introduction)
-with its cloud URL `https://ollama.com/v1` prefilled), prompts stream replies from
-`POST {base}/chat/completions` — reasoning live in a thinking block, the answer in markdown,
-token usage and a context gauge in the footer — and tool calls (`read` / `write` / `edit` / `bash`) execute for
-real, their results feeding back into the stream. Sessions are append-only JSONL trees in
-`~/.pebble/sessions/`, resumed on launch; the last model pick returns on every start-up,
-`/cd` moves the working directory (the current session moves with it), and `/sessions`
-resumes any past session from a menu grouped by working folder (the current one first)
-— its rows named by each session's `/name` label, else its first prompt.
-`/thinking` picks
-the level from a menu, `/context` shows what the model sees, and `/compact` summarizes the
-session so far into a brief the model continues from — the footer's amber gauge suggests it.
-Skills — folders in
-`~/.pebble/skills/` — become `/skill:<name>` commands, and the model can load them itself
-from the system prompt's index. While the model works, a
-spinning-diamond bar (a random phrase from `~/.pebble/spinner_texts.json`) runs above the
-editor, and drag-selecting text copies it on release.
+</div>
 
-## Run
+Pebble is a keyboard-driven terminal coding agent built with [Textual](https://github.com/Textualize/textual). It connects to any OpenAI-compatible API—including local and cloud [Ollama](https://docs.ollama.com/api/introduction)—streams model reasoning and Markdown replies, executes real workspace tools (`read`, `write`, `edit`, `bash`), and persists conversations as append-only session trees under `~/.pebble/`.
 
-Dev, from the repo:
+## Features
 
-```
-uv sync
-uv run pebble
-```
+- **OpenAI-compatible providers & parallel discovery:** Save multiple endpoints via `/connect` (using the Ollama preset or a custom OpenAI-compatible URL) and fetch models across all configured endpoints concurrently via `/models`, with type-to-filter search and automatic capability and pricing discovery.
+- **Workspace tools with visual diffs:** Execute `read`, `write`, `edit`, and `bash` with schema-driven argument coercion and validation—turning validation errors into structured model feedback rather than crashes. Inspect syntax-tinted unified diffs in collapsible tool cards (`Ctrl+O`), run platform-matched shells (`PowerShell` on Windows, `/bin/sh` on Linux/macOS) with a 120-second default timeout and output capping/spooling (last 200 lines / 32 KB), and kill the entire process tree immediately on `Escape`.
+- **Streaming, reasoning & transcript ergonomics:** Stream Server-Sent Events (SSE) live into collapsible reasoning blocks (`Ctrl+T`) and verbatim Markdown replies. Configure per-model thinking effort (`/thinking`, reflected in the prompt editor border color), track progress in an animated working bar showing live tool labels and customizable phrases, auto-follow output with a **Jump to Bottom** button when scrolling up, and copy transcript selections on mouse release via OSC 52.
+- **Smart input & workspace context:** Trigger an inline `/` command palette or `@` workspace file-mention palette (background-indexed with `.git`, `.venv`, `node_modules`, and `__pycache__` pruned, highlighted in the editor), navigate `↑`/`↓` prompt history from edge lines with automatic draft preservation, and re-read project `AGENTS.md` instructions on every turn.
+- **Persistent sessions & manual compaction:** Store conversations in append-only JSONL trees under `~/.pebble/sessions/` and automatically resume the latest session for the current working directory—replaying prompts, replies, compaction briefs, and tool-call cards. Switch across project folders with `/sessions`, label conversations with `/name`, and summarize older turns on demand with `/compact`.
+- **Extensible skills:** Package reusable workflows as `SKILL.md` folders under `~/.pebble/skills/` with lightweight system-prompt indexing for on-demand reading and explicit `/skill:<name>` invocation.
+- **Live telemetry footer:** Monitor the session title, active model, cumulative token counts (`↑in ↓out`), generation speed (`tok/s`), session spend (`$X.XX` when pricing is exposed by the provider, `—` otherwise), thinking level, a 10-cell color-coded context gauge (blue `< 50%`, amber `50–79%` with a one-time `/compact` suggestion, red `≥ 80%`), and the current working directory.
 
-Or install it once as a global `pb` — callable from any folder, like `claude`:
+## Installation
 
-```
+### Prerequisites
+
+- Python 3.11 or newer
+- [`uv`](https://docs.astral.sh/uv/)
+
+### Global CLI Install (Recommended)
+
+Install `pb` and `pebble` onto your `PATH` as an editable tool so updates in this repository take effect on the next launch:
+
+```bash
 uv tool install --editable .
 pb
 ```
 
-`pb` not found in a new terminal? Run `uv tool update-shell` once. The install is
-**editable** — it runs this checkout live, so code changes apply on the next launch with
-nothing to re-run; only a changed dependency or a new `[project.scripts]` entry point
-needs `uv tool install --editable . --force` again.
+If `pb` is not recognized in a new terminal session, run `uv tool update-shell` once. Re-run `uv tool install --editable . --force` only when project dependencies or entry points in `pyproject.toml` change.
 
-State lives in `~/.pebble/`, created on first launch: connections and skills follow you
-into every folder, sessions are kept per folder.
+### Run from Source (Development)
 
-## Keys
+```bash
+uv sync
+uv run pebble
+```
 
-| key | action |
+## Quick Start
+
+1. Launch `pb` (or `uv run pebble`) inside your project directory.
+2. Run `/connect` to add an API endpoint: choose **Ollama** to prefill `https://ollama.com/v1` (or edit it to `http://localhost:11434/v1` for a local server), or choose **Custom (OpenAI-Compatible)** for providers such as OpenRouter, vLLM, or LiteLLM.
+3. Run `/models` to pick a model—start typing immediately to filter the list. For Ollama endpoints, Pebble also probes per-model thinking levels and context limits via `/api/show`.
+4. Type a prompt and press `Enter`. Reference workspace files inline with `@`, invoke commands with `/`, or inspect the active request payload with `/context`.
+
+## Commands
+
+| Command | Description |
 |---|---|
-| `Enter` | send prompt / run command (or highlighted palette suggestion) |
-| `Shift+Enter` | newline (needs a terminal with enhanced keyboard support, e.g. Windows Terminal) |
-| `/` | command palette (type `/` in the editor; click a row or press `Enter` to pick) |
-| `@` | file palette (type `@` mid-prompt; `↑`/`↓` + `Tab`, `Enter` or a click inserts `@path` in place, highlighted) |
-| `↑` / `↓` | move the palette's suggestion while it is open; with it closed, browse prompt history from the first/last line (the unsent draft is restored at the bottom) |
-| `Tab` | complete the command — or the `@` path — with the selected suggestion |
-| `Ctrl+O` | expand / collapse tool output |
-| `Ctrl+T` | show / hide thinking blocks |
-| `Escape` | stop the response / close a menu |
-| `Ctrl+Q` | quit |
-| Mouse drag | select transcript text — releasing the button copies it to the clipboard |
+| `/connect` | Add or update an OpenAI-compatible provider connection |
+| `/models` | Gather models from all saved connections in parallel, filter by typing, and select one |
+| `/thinking` | Pick the active model's thinking effort level (provider-reported tiers or `none`/`medium`/`high`) |
+| `/context` | Inspect what the next request sends by category (`system`, `AGENTS.md`, `skills`, `session`, `tools`) |
+| `/compact` | Summarize earlier turns into a state-of-the-work brief and continue in the same session |
+| `/sessions` | Browse and resume past sessions grouped by working directory (switches `cwd` for other projects) |
+| `/name [label]` | Set a human-readable label for the current session, or display the current title when run bare |
+| `/new` | Start a fresh session while keeping the last selected model |
+| `/cd <path>` | Change the working directory; tools, `AGENTS.md`, `@` file indexing, and the active session move with it |
+| `/help` | Display keyboard shortcuts in the transcript |
+| `/skill:<name> [prompt]` | Load a skill from `~/.pebble/skills/<name>/SKILL.md` (bare, with a prompt, or inline mid-prompt) |
 
-## Connect & models
+## Keybindings
 
-| command | does |
+| Key / Input | Action |
 |---|---|
-| `/connect` | pick a provider profile (Ollama prefills `https://ollama.com/v1`), enter URL + key, save the connection |
-| `/models` | gather models from every connection in parallel (a hung endpoint never delays the rest) and pick one — just type to filter the list; Ollama models then offer their API-reported thinking levels, remembered per model |
-| `/thinking` | pick the model's thinking level from the same menu the `/models` choice shows — the API's levels, or none/medium/high when unknown |
-| `/context` | show what the next request sends, by category: system prompt, `AGENTS.md`, skills, session, tools — sizes, counts, a share bar |
-| `/sessions` | resume any past session — a menu grouped by working folder, the current folder first, type to filter by name (the session's `/name` label, else its first prompt); picking one from another folder changes the working directory to match it |
-| `/name` | label the current session — `/sessions` rows, its search, and the footer's session cell show the label; bare `/name` prints the current one |
-| `/cd` | change the working directory (relative or absolute); tools, `AGENTS.md`, and the current session follow it |
-| `/skill:<name>` | load a skill from `~/.pebble/skills/` — bare, with a prompt (`/skill:pancakes make pancakes`), or named mid-prompt (`I want /skill:pancakes make pancakes`); the skill's instructions join the conversation, then the model answers |
+| `Enter` | Send prompt, run highlighted `/` command, or complete highlighted `@` file path |
+| `Shift+Enter` | Insert a newline (requires enhanced keyboard protocol support, e.g., Windows Terminal, Kitty, WezTerm, Ghostty, or iTerm2) |
+| `/` | Open the slash-command palette |
+| `@` | Open the workspace file-mention palette |
+| `↑` / `↓` | Move selection while a palette is open; browse prompt history from the first/last editor line when closed (restoring unsent drafts) |
+| `Tab` | Complete the highlighted `/` command or `@` path |
+| `Ctrl+O` | Expand or collapse tool output cards |
+| `Ctrl+T` | Expand or collapse thinking blocks |
+| `Escape` | Close an open modal, stop an active stream or tool, dismiss the palette (keeping your draft), or clear the editor |
+| `Ctrl+Q` | Quit Pebble |
+| `Mouse drag` | Select transcript text and copy to clipboard on release via OSC 52 (the editor preserves native text selection) |
 
-Connections are stored in `~/.pebble/` — the global home, created at startup — with
-`reasoning_effort` saved as `high`; a remembered per-model pick overrides it per
-request. Ollama thinking-level picks are remembered per connection + model in
-`~/.pebble/model_prefs.json`, and the last picked model in `~/.pebble/last_model.json` —
-it returns on the next start-up and on `/new`.
+## Built-in Tools
 
-## Chat
+| Tool | Purpose | Key behavior |
+|---|---|---|
+| `read` | Read UTF-8 files with 1-indexed line numbers | Defaults to the first 2,000 lines; supports `offset` and `limit` pagination |
+| `write` | Create or overwrite files | Automatically creates missing parent directories and generates a UI unified diff |
+| `edit` | Apply targeted exact-text replacements (`edits[]`) | Verifies every `oldText` matches once before writing; generates a UI unified diff |
+| `bash` | Execute shell commands in the working directory | Uses `PowerShell` on Windows and `/bin/sh` on Linux/macOS; 120s default timeout; `Escape` tree-kill |
 
-Prompts stream the model's reasoning (collapsible, Ctrl+T) and reply into the transcript,
-while a spinning-diamond bar works above the editor — a random phrase each agent turn
-(a fresh pick whenever the model loops through tool calls), from
-`~/.pebble/spinner_texts.json` (seeded with defaults on first launch; edit the file to
-customize). The footer leads with the session's name (its `/name` label, else its
-first prompt), then counts session tokens since `/new` as `↑in ↓out tok` plus the last
-reply's generation speed in tok/s — both restored on the next launch — and shows the
-session's true cost in dollars when the provider exposes per-token prices in `/models`
-(Ollama exposes none, so its cell stays `—`). Between the usage and the working directory
-(the footer's right corner) sits a context gauge: a 10-cell bar of the last request's
-prompt tokens against the model's discovered limit — Ollama's `num_ctx` (else the trained
-max), or the `context_length`/`max_model_len` the cloud providers put in `/models` — blue
-under half, amber under 80%, red past it, so the bar itself says when to `/new`; models
-whose provider exposes nothing fall back to a 500k peg. Caps and prices are cached per
-model in `~/.pebble/model_prefs.json` at pick time, so the gauge and the cost restore on
-resume without a network round-trip. The thinking level each request sends is the model's remembered pick (from
-the `/models` or `/thinking` menu), else the connection's default.
-
-Selecting text with the mouse copies it to the clipboard on release; a two-second toast
-in the top-right corner confirms it. shortcut: OSC 52 — plain conhost ignores it, and the
-editor keeps its own native drag-select.
-
-When the model calls a tool, Pebble coerces its arguments against the schema
-(`"50"` → `50`), validates the rest, and runs it — a failed validation becomes terse
-feedback the model retries from, never a crash. `bash` runs PowerShell on Windows,
-`/bin/sh` elsewhere; every execution lands in the transcript as a collapsible row
-(Ctrl+O). Each turn's context is the system prompt + the project's `AGENTS.md` +
-the session's root-to-leaf path.
+Before execution, Pebble coerces minor schema mismatches (such as numeric strings or single objects instead of one-item arrays) and returns validation or execution errors as terse tool output so the model can self-correct. Unified diffs are rendered exclusively in the collapsible UI cards (`Ctrl+O`) rather than echoed back into the model's context, and `bash` output exceeding 200 lines or 32,768 characters is truncated to the tail while spooling the full log to a temporary file the model can `read`.
 
 ## Skills
 
-Drop a skill folder in `~/.pebble/skills/` — the folder is created on first launch —
-Anthropic's skill format: a `SKILL.md` with `name`/`description` frontmatter and the
-instructions in its body, plus optional `scripts/`, `references/`, `assets/` folders.
-Skills load at startup and each becomes a `/skill:<name>` command in the palette
-(the folder name is the name).
+Drop reusable workflow folders into `~/.pebble/skills/` using the `SKILL.md` format:
 
-The system prompt tells the model only each skill's title, description and path — it
-loads one itself, by reading the file, whenever a task matches (and keeps reading into
-`scripts/`/`references/` as the skill directs). Naming a skill in your prompt appends
-the instructions to the conversation directly: `I want /skill:pancakes make pancakes`
-sends your text, then the skill's content, then the model answers;
-`/skill:pancakes` alone loads it; `/skill:pancakes make pancakes` treats the args as
-the prompt. shortcut: skills are read at startup — add one mid-session and restart to
-pick it up.
-
-## Sessions
-
-One append-only JSONL file per session, under `~/.pebble/sessions/--<cwd>--/`, organized by
-working directory. Every line is one entry (message, tool call or result, model or
-thinking-level switch, usage) linked to its parent — a tree, whose current leaf is the
-conversation. Launching Pebble resumes the newest session for the directory (the model
-pick comes back with it) and replays the record — prompts, replies, and every tool
-call as the same collapsed card it rendered live (result text and real duration; the
-tinted diffs are UI-only and don't survive a restart); `/new` starts a fresh file; `/cd` relocates the current session
-into the new directory's folder, so it resumes there instead; deleting a session is
-deleting its file. `/sessions` lists every session in every folder, grouped by the working
-directory each file's own record names — the current folder first and marked, rows named
-by each session's `/name` label, else its first prompt, type to filter; picking a session from another folder
-changes the cwd there, and the current session is left where it belongs (a switch never
-relocates it, unlike `/cd`). shortcut: no rewind/branching UI yet — the tree format already supports it.
-
-## Test
-
+```text
+~/.pebble/skills/
+└── code-review/
+    ├── SKILL.md           # Frontmatter (name, description) + instructions
+    ├── scripts/           # Optional helper scripts
+    ├── references/        # Optional reference documentation
+    └── assets/            # Optional templates or data files
 ```
+
+Pebble scans skills at startup, lists only each skill's title, description, and path in the system prompt so the model can read them on demand, and registers `/skill:<name>` in the command palette. You can also invoke a skill directly—bare (`/skill:code-review`), with arguments (`/skill:code-review check auth.py`), or inline mid-prompt (`Please /skill:code-review this module`).
+
+## Configuration & State
+
+All persistent user data lives in `~/.pebble/` (created automatically on first launch), keeping configuration global while workspace tools, `AGENTS.md`, and session resumption scope to your active working directory:
+
+```text
+~/.pebble/
+├── connections.json     # Saved provider endpoints and defaults
+├── model_prefs.json     # Per-model thinking picks, context limits, and token pricing
+├── last_model.json      # Most recently selected model (restored on launch and /new)
+├── spinner_texts.json   # Customizable working-bar phrases (seeded on first launch)
+├── skills/              # User skill folders (<name>/SKILL.md)
+└── sessions/            # Append-only JSONL session trees grouped by working directory
+```
+
+## Development & Testing
+
+Run the full test suite:
+
+```bash
 uv run pytest
 ```
 
-## Docs
+The entire test suite runs offline using Textual's headless `Pilot` harness with faked stream/HTTP boundaries and isolated temporary home directories, requiring no live API keys or network calls.
 
-Contributor docs live in [`docs/`](docs/README.md) — start at
-[`docs/overview.md`](docs/overview.md) for the big picture, `docs/mechanics/` for how
-each subsystem works, `docs/pitfalls.md` + `docs/decisions.md` for the invariants and
-the "why" before changing code, and `docs/technical/` for formats, storage, providers,
-tests, and styles. `AGENTS.md` stays the authoritative source for invariants and
-commands; the docs explain and link to it.
+## Documentation
+
+- [`docs/README.md`](docs/README.md) — Documentation index and reading paths
+- [`docs/overview.md`](docs/overview.md) — Terminal UI layout, turn lifecycle, and module map
+- [`docs/mechanics/`](docs/mechanics/agent-loop.md) — Subsystem deep dives (agent loop, sessions, compaction, tools, streaming, palette & input, skills, and footer telemetry)
+- [`docs/decisions.md`](docs/decisions.md) & [`docs/pitfalls.md`](docs/pitfalls.md) — Design trade-offs and engineering invariants
+- [`docs/technical/`](docs/technical/architecture.md) — Architecture, JSONL session format, `~/.pebble/` layout, providers & capabilities, styles & widgets, and testing
+- [`AGENTS.md`](AGENTS.md) — Authoritative contributor checklist and project invariants
+
+## Acknowledgments
+
+Pebble is built with [Textual](https://github.com/Textualize/textual) and draws inspiration from Pi.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

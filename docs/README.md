@@ -1,6 +1,6 @@
 # Pebble Documentation
 
-Welcome to the documentation for **Pebble** — a Pi-inspired coding agent terminal UI built with [Textual](https://github.com/Textualize/textual).
+Welcome to the documentation for **Pebble** — a terminal coding agent built with [Textual](https://github.com/Textualize/textual).
 
 These pages explain how Pebble behaves, how its subsystems fit together, and why it is built the way it is. Rather than acting as a line-by-line code index, the docs are organized around mental models, user-visible behavior, design trade-offs, and practical contributor guides.
 
