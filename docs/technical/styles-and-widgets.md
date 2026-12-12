@@ -4,7 +4,7 @@ Pebble's visual presentation splits cleanly between `src/pebble/styles.tcss` (th
 
 ## Visual palette and thinking indicators
 
-Pebble uses a dark Pi-inspired color scheme anchored on `#0e1116` (`Screen`) and `#151a21` (panels, status bar, code outputs, and modal overlays), with `#2a303b` borders and three semantic accent colors: `#9ecbff` (blue), `#d29a3a` (amber), and `#f26d6d` (red).
+Pebble uses a dark color scheme anchored on `#0e1116` (`Screen`) and `#151a21` (panels, status bar, code outputs, and modal overlays), with `#2a303b` borders and three semantic accent colors: `#9ecbff` (blue), `#d29a3a` (amber), and `#f26d6d` (red).
 
 The prompt editor (`#prompt`) visually reflects the active thinking level via its tall border:
 

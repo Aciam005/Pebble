@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Pebble is becoming an **actual coding agent TUI, inspired by Pi**, built with [Textual](https://github.com/Textualize/textual).
+Pebble is a **coding agent TUI** built with [Textual](https://github.com/Textualize/textual).
 Today it's an agent: `/connect` and `/models` save OpenAI-compatible connections in `~/.pebble`
 (a global home, shared by every folder) as provider profiles — generic, or Ollama with its cloud URL prefilled — and prompts stream
 replies from `POST {base}/chat/completions` (reasoning live in a thinking block, the answer
@@ -118,7 +118,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 | `src/pebble/styles.tcss` | All visuals: colors, borders (editor border color = thinking level), the working bar, the top-docked toast rack, and the modal menu sized to fit its own children (`max-height: 18` — at 16 the clamped list painted over the menu's border and the follow window fell one row short of the visible rows) |
 | `src/pebble/__init__.py` | Package marker + `__version__` — the single version source (the banner renders it, pyproject reads it via hatch) |
 | `pyproject.toml` | uv project, `pebble` + `pb` entry points, dev deps, dynamic version read from `src/pebble/__init__.py` |
-| `README.md` | User-facing run instructions + key table |
+| `README.md` | User-facing overview, installation, command reference, and keybindings |
 
 ## Tests and generated files (not part of the TUI)
 
@@ -226,7 +226,7 @@ uv tool install --editable .  # optional: pb on PATH, runs this checkout live �
 - **Deltas are appended verbatim**: stream chunks go into `Markdown.append` / `ThinkingBlock.append`
   exactly as the API sent them, never re-split — `Markdown.append` concatenates raw, so reshaping
   chunks is how words once glued together at seams ("reproduceit").
-- **Keys mirror Pi**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
+- **Core keybindings**: Enter send, Shift+Enter newline, Ctrl+O tool output, Ctrl+T thinking,
   Escape stop / close menus, Ctrl+Q quit — while the command
   palette is open, ↑/↓ move its suggestion and Tab completes it; with it closed, ↑/↓ at
   the editor's first/last line browse prompt history (the draft restored at the bottom),
